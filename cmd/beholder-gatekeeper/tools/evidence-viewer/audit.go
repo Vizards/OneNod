@@ -1075,7 +1075,7 @@ func modelContextProvenanceValid(raw json.RawMessage) bool {
 	if header.SchemaVersion == 2 {
 		return threeDomainModelContextProvenanceValid(raw)
 	}
-	if header.SchemaVersion == 3 || header.SchemaVersion == 4 || header.SchemaVersion == 5 {
+	if header.SchemaVersion >= 3 && header.SchemaVersion <= modelcontract.UserRoleSchema {
 		return chronologicalThreeDomainModelContextProvenanceValid(raw)
 	}
 	if header.SchemaVersion != 0 && header.SchemaVersion != 1 {
@@ -1099,12 +1099,12 @@ func modelContextProvenanceValid(raw json.RawMessage) bool {
 		return false
 	}
 	for _, message := range input.HumanIntent.PriorMessages {
-		if message.Source != "human-message" || message.TrustClass != "human-authored" {
+		if message.Source != modelcontract.LegacyUserSource || message.TrustClass != modelcontract.LegacyUserTrustClass {
 			return false
 		}
 	}
 	for _, context := range input.AgentContext.AmbientContext {
-		if context.Source == "" || context.TrustClass == "" || context.TrustClass == "human-authored" {
+		if context.Source == "" || context.TrustClass == "" || context.TrustClass == modelcontract.LegacyUserTrustClass {
 			return false
 		}
 	}
@@ -1141,14 +1141,14 @@ func threeDomainModelContextProvenanceValid(raw json.RawMessage) bool {
 	}
 	if json.Unmarshal(raw, &input) != nil ||
 		input.UserMessages.Current.Source != "managed-current-user-prompt" ||
-		input.UserMessages.Current.TrustClass != "human-authored" ||
+		input.UserMessages.Current.TrustClass != modelcontract.LegacyUserTrustClass ||
 		input.CoreVerifiedFacts.ActualRequest.VerificationScope != "operation-and-target-bound-by-core" ||
 		input.CoreVerifiedFacts.CapturedContext.CurrentToolCall.Source != "managed-pre-tool-use" ||
 		input.CoreVerifiedFacts.CapturedContext.CurrentToolCall.TrustClass != "core-captured" {
 		return false
 	}
 	for _, value := range input.UserMessages.Prior {
-		if value.Source != "human-message" || value.TrustClass != "human-authored" {
+		if value.Source != modelcontract.LegacyUserSource || value.TrustClass != modelcontract.LegacyUserTrustClass {
 			return false
 		}
 	}
@@ -1158,7 +1158,7 @@ func threeDomainModelContextProvenanceValid(raw json.RawMessage) bool {
 		input.CoreVerifiedFacts.CapturedContext.AmbientContext,
 	} {
 		for _, value := range values {
-			if value.Source == "" || value.TrustClass == "" || value.TrustClass == "human-authored" {
+			if value.Source == "" || value.TrustClass == "" || value.TrustClass == modelcontract.LegacyUserTrustClass {
 				return false
 			}
 		}

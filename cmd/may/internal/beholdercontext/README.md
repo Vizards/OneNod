@@ -37,7 +37,12 @@ release artifact.
 
 ## Cross-harness observation prototype (macOS)
 
-The worker accepts a native event on stdin. The default adapter is `codex`.
+An existing managed Codex installation uses its current hook registrations
+and command line when upgraded. The worker selects the `codex` adapter by
+default inside the existing process. A fresh Codex installation uses the
+[managed configuration](managed.example.toml).
+
+The worker accepts a native event on stdin.
 `--harness agy` selects the Antigravity adapter for both CLI and ACP. Hosts
 that preserve Antigravity workspace hooks can use the same configuration. The
 event sent to the fixture contains the harness, lifecycle phase, session ID

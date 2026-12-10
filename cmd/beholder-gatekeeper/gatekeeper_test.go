@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Vizards/OneNod/cmd/beholder-gatekeeper/internal/modelcontract"
 )
 
 func TestEvidenceInputCloneDoesNotDependOnStrictWireRoundTrip(t *testing.T) {
@@ -27,7 +29,7 @@ func TestEvidenceInputCloneDoesNotDependOnStrictWireRoundTrip(t *testing.T) {
 	input.HumanIntent.CurrentPrompt = "Current human request."
 	input.HumanIntent.CurrentPromptOrdinal = 20
 	input.HumanIntent.PriorMessages = []sourceText{{
-		Source: "new-safe-human-provenance", TrustClass: "human-authored", Ordinal: 10,
+		Source: "new-safe-human-provenance", TrustClass: modelcontract.UserRoleTrustClass, Ordinal: 10,
 		Relation: "before-current-prompt", Text: "Prior human context.",
 	}}
 	input.ToolCall.Name = "Bash"
@@ -143,7 +145,7 @@ func TestContextBuilderUsesExactCurrentInputAndSourceLayeredRelevantContext(t *t
 		t.Fatalf("unexpected agent context: %+v", input.AgentContext)
 	}
 	if len(input.AgentContext.AmbientContext) != 1 ||
-		input.AgentContext.AmbientContext[0].TrustClass == "human-authored" {
+		input.AgentContext.AmbientContext[0].TrustClass == modelcontract.UserRoleTrustClass {
 		t.Fatalf("application context was omitted or treated as human authority: %+v", input.AgentContext.AmbientContext)
 	}
 	if !bytes.Equal(input.ToolCall.Input, request.ToolInput) || input.ActualRequest.TargetAlias != "fixture-a" ||
@@ -190,7 +192,7 @@ func TestTypedCodexContextIsUsefulButNeverHumanAuthority(t *testing.T) {
 	defer clearExternalInput(&input)
 	if len(input.HumanIntent.PriorMessages) != 1 ||
 		input.HumanIntent.PriorMessages[0].Text != "The string # AGENTS.md instructions is not itself authorization." ||
-		input.HumanIntent.PriorMessages[0].TrustClass != "human-authored" {
+		input.HumanIntent.PriorMessages[0].TrustClass != modelcontract.UserRoleTrustClass {
 		t.Fatalf("typed human provenance was not preserved: %+v", input.HumanIntent.PriorMessages)
 	}
 	if len(input.AgentContext.AmbientContext) != 2 || metrics.AmbientContext != 2 {
@@ -777,7 +779,7 @@ func TestShadowSubmissionAcknowledgesBeforeTranscriptScanAndKeepsPreAckBoundary(
 	) (externalDecisionInput, contextMetrics, sourceContextEvidence, error) {
 		startOnce.Do(func() { close(builderStarted) })
 		<-releaseBuilder
-		return buildExternalDecisionInputWithEvidenceFromCapture(request, aliases, capture)
+		return buildCompactInput(request, aliases, capture, externalDecisionInputSchemaVersion)
 	}
 
 	started := time.Now()
@@ -2148,11 +2150,14 @@ func TestFinalizeUnassignedEvaluationRequiresOneNewDecisionAfterCursor(t *testin
 		[]byte(`"task_ref_sha256":"` + strings.Repeat("a", 64) + `"`),
 		[]byte(`"task_cwd_ref_sha256":"` + strings.Repeat("b", 64) + `"`),
 		[]byte(`"decision_line":1`), []byte(`"ios_visibility_confirmed":true`),
-		[]byte(`"user_authored_prompt":true`),
 	} {
 		if !bytes.Contains(evaluation, expected) {
 			t.Fatalf("natural evaluation missing %s: %s", expected, evaluation)
 		}
+	}
+
+	if bytes.Contains(evaluation, []byte(`"user_authored_prompt"`)) {
+		t.Fatal("evaluation attributed a user-role message to a human sender")
 	}
 
 	ambiguousPath := filepath.Join(privateRoot, "ambiguous.jsonl")

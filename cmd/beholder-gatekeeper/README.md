@@ -106,6 +106,12 @@ projection in boundary evidence while retaining the original text there. This
 matches text representations; image pixels are not interpreted by the current
 text-only approval model. Core prompt recovery uses the same shared fixtures.
 
+A `user_message` records the user role received by the harness in the bound
+session. The sender’s identity is unknown. Compact model input schema 6
+uses `harness-reported-user-role` for these messages, including the current
+turn anchor. Known repository and runtime context keep their source labels.
+The evidence viewer uses the original schema when replaying older captures.
+
 Compact-input R15 helpers remain for offline regression fixtures. They cannot
 load as the v34 production profile, and a retrieval-configured model call cannot
 silently fall back to the compact request path. Historical compact benchmarks

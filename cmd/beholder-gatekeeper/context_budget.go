@@ -8,7 +8,7 @@ import "errors"
 // each class, displacement is chronological and visible in evidence.
 func enforceRelatedContextBudget(output *relatedContext) error {
 	humanBytes := 0
-	for _, entry := range output.priorHumans {
+	for _, entry := range output.priorUserMessages {
 		humanBytes += len(entry.Text)
 	}
 	if humanBytes > maximumRelatedContextBytes {
