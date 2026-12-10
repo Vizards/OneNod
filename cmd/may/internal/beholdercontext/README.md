@@ -100,9 +100,9 @@ disposable hooks after a run.
 
 Both Antigravity entry points use the same adapter. It takes the complete
 `lastUserInput` received by the native harness, including text supplied by
-its host. Codex and agy each decode native events into a session, lifecycle
+its host. The harness adapters decode native events into a session, lifecycle
 phase, user message and tool context. Core obtains the pending operation
-separately from the requester. Both sources feed the existing Gatekeeper
+separately from the requester. These observations feed the existing Gatekeeper
 policy, Core signature and Gateway verification.
 
 To opt in on macOS, configure Core's existing `serve` mode with
@@ -132,3 +132,37 @@ the digest of the exact outbound operation. Missing observations, concurrent
 tool ambiguity, a changed transcript prefix, or an ended execution during
 review preserve interactive approval. This prototype covers direct `may`
 requests under `run_command`; SSH and Git retain their existing bindings.
+
+## Managed approval evidence for direct Claude Code requests
+
+Standalone Claude Code and an embedded Claude Code process use the same
+`--harness claude` worker. On macOS, set `--claude-session-root` to the
+absolute Claude projects directory (normally `~/.claude/projects` expanded
+for the requester). Add `--claude-runtime <CDHash>=<absolute-executable-path>`
+for each approved native build. Core checks the live Anthropic Developer
+ID signature and configured CDHash. A host can bundle its own copy or use the
+standalone executable. Both must load the native hooks.
+
+In the Claude settings loaded for the session, register command hooks for
+`SessionStart`, `UserPromptSubmit`, `Stop`, `StopFailure`, `PreCompact`
+and `SessionEnd`. Register `PreToolUse`, `PostToolUse` and
+`PostToolUseFailure` with the `Bash` matcher. Each invokes the same worker
+directly and reads its JSON response on stdout.
+
+```sh
+'/absolute/path/to/beholder-e1-pretool-hook' --harness claude --core-socket '/absolute/path/to/core.sock'
+```
+
+The worker replies with `{}` so Claude applies its native permission rules.
+The metadata-only fixture accepts `--probe-runtime "claude=$claude_runtime"`
+and the same hook configuration with `--probe-socket`.
+
+For fresh sessions, Core records the exact prompt ID and text from each
+`UserPromptSubmit`. Before admitting a direct request under Bash, it checks
+those receipts in order against user rows in the hook's session transcript
+(up to 1 MiB), then binds the open native call to a live execution under that
+runtime. Gatekeeper can retrieve these submissions and the pending Bash input
+as `native-hook-receipts-v1`. The pending call comes from `PreToolUse`
+because Claude can write its assistant tool record after the command starts.
+Overlapping tools, missing submissions, resumed sessions and compaction
+leave direct requests on the interactive approval path.

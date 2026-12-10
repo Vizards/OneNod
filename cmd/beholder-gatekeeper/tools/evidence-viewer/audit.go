@@ -58,6 +58,7 @@ type sourceAuditRecord struct {
 	RequesterContext      json.RawMessage       `json:"onenod_requester_context"`
 	CollectorError        *string               `json:"collector_error"`
 	TranscriptSnapshot    struct {
+		Source               string `json:"source"`
 		TaskID               string `json:"codex_task_id"`
 		CaptureBoundary      string `json:"capture_boundary"`
 		FileBytesAtOpen      int64  `json:"file_bytes_at_open"`
@@ -287,7 +288,8 @@ func inspectBundle(root, evidenceID string, allIndex []indexRecord) bundleInspec
 				manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v15" ||
 				dualShadowVersion(manifestValue.GatekeeperVersion) {
 				fallbackSource := source.CollectorError != nil && strings.HasPrefix(*source.CollectorError, "evidence-")
-				if (source.LocalRequest.Mode == "shadow" || source.LocalRequest.Mode == "shadow-submit" ||
+				nativeSnapshot := isRetrieval && source.LocalRequest.TranscriptPath == "" && (source.TranscriptSnapshot.Source == "agy-session-jsonl" || source.TranscriptSnapshot.Source == "native-hook-receipts-v1")
+				if !nativeSnapshot && (source.LocalRequest.Mode == "shadow" || source.LocalRequest.Mode == "shadow-submit" ||
 					source.LocalRequest.Mode == "authoritative") &&
 					(source.TranscriptSnapshot.TaskID == "" ||
 						!strings.HasSuffix(source.LocalRequest.TranscriptPath, source.TranscriptSnapshot.TaskID+".jsonl")) {
@@ -304,12 +306,14 @@ func inspectBundle(root, evidenceID string, allIndex []indexRecord) bundleInspec
 						source.TranscriptSnapshot.RetainedCandidates > 256)) {
 					result.Errors = append(result.Errors, "transcript-snapshot-invalid")
 				}
+				validRetrievalBoundary := isRetrieval && (source.TranscriptSnapshot.CaptureBoundary == "file-prefix-at-request-admission" ||
+					(nativeSnapshot && source.TranscriptSnapshot.Source == "native-hook-receipts-v1" && source.TranscriptSnapshot.CaptureBoundary == "native-hook-receipts-at-tool-invocation"))
 				if (manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v12" ||
 					manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v13" ||
 					manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v14" ||
 					manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v15" ||
 					dualShadowVersion(manifestValue.GatekeeperVersion)) && !fallbackSource &&
-					((source.TranscriptSnapshot.CaptureBoundary != "file-size-at-open" && !(isRetrieval && source.TranscriptSnapshot.CaptureBoundary == "file-prefix-at-request-admission")) ||
+					((source.TranscriptSnapshot.CaptureBoundary != "file-size-at-open" && !validRetrievalBoundary) ||
 						source.TranscriptSnapshot.ScannedBytes != source.TranscriptSnapshot.FileBytesAtOpen) {
 					result.Errors = append(result.Errors, "transcript-causal-boundary-invalid")
 				}

@@ -48,7 +48,8 @@ func main() {
 	var authorityMode, authorityKeyPath string
 	var scenario, surface, marker, operation, targetKind, targetID string
 	var agyRuntimes []string
-	var agyRoot string
+	var agyRoot, claudeRoot string
+	var claudeRuntimes []string
 	var probeRuntimes []string
 	var probeWorker string
 	var maximumConnections int
@@ -94,6 +95,8 @@ func main() {
 	flag.StringVar(&probeWorker, "probe-worker", "", "exact hook executable for the observation fixture")
 	flag.Func("agy-runtime", "approved agy executable as CDHash=/absolute/path (repeatable)", func(v string) error { agyRuntimes = append(agyRuntimes, v); return nil })
 	flag.StringVar(&agyRoot, "agy-session-root", "", "absolute native agy brain directory")
+	flag.Func("claude-runtime", "approved Claude Code executable as CDHash=/absolute/path (repeatable)", func(v string) error { claudeRuntimes = append(claudeRuntimes, v); return nil })
+	flag.StringVar(&claudeRoot, "claude-session-root", "", "absolute Claude projects directory")
 	flag.Parse()
 
 	if flag.NArg() != 0 || (mode != "identity" && mode != "authority-init" && !filepath.IsAbs(socketPath)) {
@@ -143,11 +146,25 @@ func main() {
 			fatal("broker initialization failed: " + err.Error())
 		}
 		defer core.close()
-		if len(agyRuntimes) > 0 || agyRoot != "" {
-			core.agy, err = newAgyEvidenceStore(agyRoot, agyRuntimes)
-			if err != nil || !filepath.IsAbs(trustedHookPath) {
-				fatal("invalid agy evidence configuration")
+		for _, registration := range []struct {
+			harness, root string
+			pins          []string
+		}{{"agy", agyRoot, agyRuntimes}, {"claude", claudeRoot, claudeRuntimes}} {
+			if registration.root == "" && len(registration.pins) == 0 {
+				continue
 			}
+			store, err := newNativeEvidenceStore(registration.harness, registration.root, registration.pins)
+			if err != nil || !filepath.IsAbs(trustedHookPath) {
+				fatal("invalid " + registration.harness + " evidence configuration")
+			}
+			for _, registered := range core.nativeStores {
+				for path := range store.runtimes {
+					if registered.runtimes[path] != "" {
+						fatal("executable registered for multiple harnesses")
+					}
+				}
+			}
+			core.nativeStores = append(core.nativeStores, store)
 		}
 		core.transportLog = newTransportLog(os.Stderr)
 		defer core.transportLog.close()

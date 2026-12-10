@@ -99,6 +99,16 @@ deployment confirmation. Its dogfooding limitations are explicit:
   and same-user files still have the call-to-spawn limitations above. The
   model can return an incorrect decision or an invalid response. Interactive
   approval handles missing evidence and invalid responses.
+- The opt-in Claude Code adapter uses the same trust boundary for the CLI
+  and hosts that run a signed Claude executable. Core pins each build and
+  pairs each native user submission with the matching primary transcript
+  message. Intent includes the full text Claude received from the host.
+  A protected Bash hook supplies the pending tool ID and arguments. The
+  model can retrieve the submitted text and that call. Assistant messages,
+  tool results and attachments are outside this evidence. A missing receipt,
+  an unsupported user content block, compacted history or ambiguous execution
+  sends the request to interactive approval. The same-user file and
+  call-to-spawn limitations also apply here.
 - Working directory, command keywords and history length do not independently
   decide user authorization. The model receives source-labelled context and
   declared coverage gaps, including different task and execution directories.

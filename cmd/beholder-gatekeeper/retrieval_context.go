@@ -75,6 +75,9 @@ func buildRetrievalDecisionInput(request localDecisionRequest, aliases map[strin
 		return fail("retrieval-snapshot-identity-mismatch")
 	}
 	source.TranscriptSnapshot = transcriptSnapshot{Source: request.snapshotSource(), CaptureBoundary: "file-prefix-at-request-admission", FileBytesAtOpen: capture.info.Size(), FileModifiedAtOpen: capture.info.ModTime().UTC()}
+	if request.snapshotSource() == "native-hook-receipts-v1" {
+		source.TranscriptSnapshot.CaptureBoundary = "native-hook-receipts-at-tool-invocation"
+	}
 	if match := codexTaskIDPattern.FindStringSubmatch(request.TranscriptPath); len(match) == 2 {
 		source.TranscriptSnapshot.TaskID = match[1]
 	}
@@ -99,7 +102,7 @@ func buildRetrievalDecisionInput(request localDecisionRequest, aliases map[strin
 		return fail("model-request-build-failed")
 	}
 	format := retrieval.IndexedFormat
-	if request.HarnessSnapshot != nil {
+	if request.snapshotSource() == "agy-session-jsonl" {
 		format = retrieval.AgyIndexedFormat
 	}
 	store, err := retrieval.FreezeFormat(ctx, format, io.NewSectionReader(capture.file, 0, capture.info.Size()), string(requestBytes), request.RequestID)

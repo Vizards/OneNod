@@ -429,11 +429,11 @@ func (coordinator *transportCoordinator) checkDirectOperation(
 		return transportError("direct-operation-invalid")
 	}
 	var checked wireResponse
-	if coordinator.broker.agy != nil && coordinator.broker.agy.runtimeIndex(peer) >= 0 {
+	if store := coordinator.broker.nativeForPeer(peer); store != nil {
 		if len(requesterDeviceIDs) != 1 || (coordinator.broker.trustMode == "production" && !coordinator.agentIdentity.matches(peer.Nodes[0].Path)) {
 			return transportError("unverified-harness-requester")
 		}
-		checked = coordinator.broker.admitAgy(peer, nonce, target)
+		checked = coordinator.broker.admitNative(store, peer, nonce, target)
 	} else {
 		if !safeJoinKey(threadID) {
 			return transportError("direct-operation-invalid")

@@ -304,7 +304,7 @@ func observeBeholderDirectRequest(
 		return beholderObservation{}
 	}
 	if !safeBeholderToken(threadID, 8, 128) {
-		if !beholdercontext.HasAgyAncestor() {
+		if !beholdercontext.HasNativeHarnessAncestor() {
 			return beholderObservation{}
 		}
 		threadID = ""
