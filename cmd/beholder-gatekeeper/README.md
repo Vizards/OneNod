@@ -51,6 +51,12 @@ snapshot remains in private evidence. Disk capacity and the total deadline
 still limit collection; this does not promise arbitrarily large files can be
 indexed within 30 seconds.
 
+For agy, Claude Code and DSH, Core sends a bounded `native-history-v1`
+snapshot frozen at the pending shell invocation. The same retrieval tools
+query visible user and assistant messages newest first and join tool inputs
+to results by native call ID. `raw_event` in these snapshots returns the
+adapter’s normalized row. A pending call has only its observed input.
+
 The primary has a 30-second total budget, including admission and snapshot
 collection, with no automatic retry or model fallback. There are at most 24
 rounds, 32 calls per round, eight concurrent local reads, 128,000 payload

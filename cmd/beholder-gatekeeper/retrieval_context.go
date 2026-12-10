@@ -75,7 +75,7 @@ func buildRetrievalDecisionInput(request localDecisionRequest, aliases map[strin
 		return fail("retrieval-snapshot-identity-mismatch")
 	}
 	source.TranscriptSnapshot = transcriptSnapshot{Source: request.snapshotSource(), CaptureBoundary: "file-prefix-at-request-admission", FileBytesAtOpen: capture.info.Size(), FileModifiedAtOpen: capture.info.ModTime().UTC()}
-	if request.snapshotSource() == "native-hook-receipts-v1" {
+	if retrieval.IsNativeHookSnapshot(request.snapshotSource()) {
 		source.TranscriptSnapshot.CaptureBoundary = "native-hook-receipts-at-tool-invocation"
 	}
 	if match := codexTaskIDPattern.FindStringSubmatch(request.TranscriptPath); len(match) == 2 {

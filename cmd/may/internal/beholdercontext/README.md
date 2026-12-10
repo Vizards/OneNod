@@ -118,15 +118,17 @@ Configure the native `SessionStart`, `PreInvocation`, `PreToolUse`,
 '/absolute/path/to/beholder-e1-pretool-hook' --harness agy --core-socket '/absolute/path/to/core.sock'
 ```
 
-Use the native `run_command` matcher for the two tool hooks. The remaining
+Use the native `*` matcher for both tool hooks so earlier calls and their
+results carry their native IDs. Only `run_command` opens a request window. The remaining
 events use command hooks without a matcher. The worker has to run as a
 direct child of the runtime. On the managed path it relays private
 evidence to Core. Keep its native hook response on stdout.
 
 Core checks the native user turn and shell command against the session's
 `transcript_full.jsonl`, then binds the direct requester through kernel
-process ancestry. The model can retrieve the frozen original transcript
-up to the observed tool invocation. Signed permits bind the requester and
+process ancestry. Core matches the planner’s tool name and arguments to each native hook’s
+execution step and call ID. The model can retrieve visible user and
+assistant messages, completed tool exchanges and the pending shell call. Signed permits bind the requester and
 the digest of the exact outbound operation. Missing observations, concurrent
 tool ambiguity, a changed transcript prefix, or an ended execution during
 review preserve interactive approval. This prototype covers direct `may`
@@ -160,9 +162,10 @@ For fresh sessions, Core records the exact prompt ID and text from each
 `UserPromptSubmit`. Before admitting a direct request under Bash, it checks
 those receipts in order against user rows in the hook's session transcript
 (up to 1 MiB), then binds the open native call to a live execution under that
-runtime. Gatekeeper can retrieve these submissions and the pending Bash input
-as `native-hook-receipts-v1`. The pending call comes from `PreToolUse`
-because Claude can write its assistant tool record after the command starts.
+runtime. Gatekeeper can retrieve the submissions, assistant replies, and native
+`tool_use` and `tool_result` blocks by exact `tool_use_id`. The pending
+call comes from `PreToolUse` because Claude can write its assistant tool
+record after the command starts.
 Overlapping tools, missing submissions, resumed sessions and compaction
 leave direct requests on the interactive approval path.
 
@@ -179,8 +182,9 @@ DSH agent preset selected by an ACP host, including Lody.
     socket: /absolute/path/to/core.sock
 ```
 
-The adapter observes a fresh session's native user text and pending shell
-invocation. Core identifies the worker's parent and the requester's ancestry
+At shell invocation the adapter captures the visible user and assistant
+messages and the native tool arguments and results from the owning agent’s
+ordered session events. Each result retains its native call ID. Core identifies the worker's parent and the requester's ancestry
 by PID and start time. Evidence includes the native session, turn and tool
 call and the independent credential operation. A shared runtime with
 conflicting session IDs, overlapping shell calls or a missing receipt

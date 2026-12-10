@@ -22,6 +22,12 @@ import (
 const IndexedFormat = "indexed-jsonl-v1"
 const AgyIndexedFormat = "agy-indexed-jsonl-v1"
 
+// Native captures have no Codex transcript path. Earlier builds stored only
+// hook receipts; both generations use the standard indexed record schema.
+func IsNativeHookSnapshot(source string) bool {
+	return source == "native-history-v1" || source == "native-hook-receipts-v1"
+}
+
 type span struct {
 	offset, bytes int64
 	chars         int
