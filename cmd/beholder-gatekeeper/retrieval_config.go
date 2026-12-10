@@ -44,7 +44,7 @@ func validateConfirmedConfig(config confirmedConfig) error {
 	config.Model.DisabledModels = []string{"gpt-5.6-luna"}
 	config.Model.PrimaryID, config.Comparison.ModelID = "deepseek-v4-flash", "deepseek-v4-flash"
 	config.Invocation.TimeoutMS, config.Comparison.TimeoutMS = 10000, 600000
-	config.Messages.ModelInputSchemaVersion = externalDecisionInputSchemaVersion
+	config.Messages.ModelInputSchemaVersion = frozenCandidateInputSchemaVersion
 	config.Messages.TopLevelProvenanceDomains = []string{"user_messages", "assistant_messages", "core_verified_facts"}
 	config.Messages.UserMessageOrder = userMessageOrder
 	config.Messages.LatestMessageIndexPointsToLast = true

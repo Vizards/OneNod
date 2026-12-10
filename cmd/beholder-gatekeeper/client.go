@@ -210,10 +210,13 @@ func newGatekeeperService(
 		waitingSlots:        make(chan struct{}, config.Invocation.MaximumConcurrency),
 		comparisonSemaphore: make(chan struct{}, config.Comparison.MaximumParallelPairs),
 		binarySHA256:        binarySHA256, policySHA256: gatekeeperPolicySHA256(),
-		buildInput: buildExternalDecisionInputWithEvidenceFromCapture,
 	}
 	if config.Retrieval.Enabled {
 		service.buildInput = buildRetrievalDecisionInput
+	} else {
+		service.buildInput = func(request localDecisionRequest, aliases map[string]string, capture *transcriptCapture) (externalDecisionInput, contextMetrics, sourceContextEvidence, error) {
+			return buildCompactInput(request, aliases, capture, config.Messages.ModelInputSchemaVersion)
+		}
 	}
 	return service, nil
 }
@@ -254,7 +257,7 @@ func validateCompactConfig(config confirmedConfig) error {
 		config.Authority.EscalateBehavior != "create-pending-request-and-use-existing-pwa" ||
 		config.Authority.FailureBehavior != "create-pending-request-and-use-existing-pwa" ||
 		config.Authority.AttestationLifetimeSeconds != 30 || config.Authority.ComparisonCanAffectAuthority ||
-		config.Messages.ModelInputSchemaVersion != externalDecisionInputSchemaVersion ||
+		(config.Messages.ModelInputSchemaVersion != frozenCandidateInputSchemaVersion && config.Messages.ModelInputSchemaVersion != externalDecisionInputSchemaVersion) ||
 		!equalStringSlices(config.Messages.TopLevelProvenanceDomains, []string{"user_messages", "assistant_messages", "core_verified_facts"}) ||
 		config.Messages.UserMessageOrder != userMessageOrder || !config.Messages.LatestMessageIndexPointsToLast ||
 		!config.Messages.SessionOrdinalAuthoritativeForOrder ||
