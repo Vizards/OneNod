@@ -673,7 +673,7 @@ func (service *gatekeeperService) callModelVariant(
 	deadlines ...time.Time,
 ) (result modelCallResult) {
 	if service.workerMayPath != "" {
-		return service.callWorkerRetrievalModel(content, bundle, evidenceID, variant, deadlines...)
+		return service.callWorkerRetrievalModel(content, bundle, evidenceID, deadlines...)
 	}
 	if service.config.Retrieval.Enabled || (bundle != nil && bundle.retrieval != nil) {
 		return service.callRetrievalModel(content, bundle, evidenceID, variant, deadlines...)
