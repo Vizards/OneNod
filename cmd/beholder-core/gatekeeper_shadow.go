@@ -29,6 +29,7 @@ type shadowGatekeeperClient struct {
 }
 
 type gatekeeperLocalRequest struct {
+	HarnessSnapshot   *nativeTranscript     `json:"native_transcript,omitempty"`
 	SchemaVersion     int                   `json:"schema_version"`
 	RequestID         string                `json:"request_id"`
 	Mode              string                `json:"mode"`
@@ -364,7 +365,7 @@ func (broker *broker) runShadowGatekeeperWithEvidence(
 		Prompt:         append([]byte(nil), response.decisionContext.Prompt...),
 		ToolName:       response.Envelope.Host.ToolName,
 		ToolInput:      append(json.RawMessage(nil), response.decisionContext.ToolInput...),
-		TranscriptPath: response.decisionTranscriptPath, CWD: response.decisionCWD,
+		TranscriptPath: response.decisionTranscriptPath, CWD: response.decisionCWD, HarnessSnapshot: response.sourceSnapshot(),
 		Evidence:      evidence,
 		ActualRequest: localGatekeeperTarget(target),
 	})
@@ -434,6 +435,7 @@ func (broker *broker) runGatekeeperWithEvidence(
 		response.clearTransient()
 		return "escalate", "", nil
 	}
+	source := response.approvalSource
 	decision, err := broker.gatekeeper.decide(gatekeeperLocalRequest{
 		SchemaVersion: gatekeeperWireSchemaVersion, RequestID: requestID, Mode: "authoritative",
 		RequesterDeviceID: requesterDeviceID,
@@ -441,7 +443,8 @@ func (broker *broker) runGatekeeperWithEvidence(
 		ToolName:          response.Envelope.Host.ToolName,
 		ToolInput:         append(json.RawMessage(nil), response.decisionContext.ToolInput...),
 		TranscriptPath:    response.decisionTranscriptPath, CWD: response.decisionCWD,
-		Evidence: evidence, ActualRequest: localGatekeeperTarget(target),
+		HarnessSnapshot: response.sourceSnapshot(),
+		Evidence:        evidence, ActualRequest: localGatekeeperTarget(target),
 	})
 	clear(evidence)
 	response.clearTransient()
@@ -468,7 +471,11 @@ func (broker *broker) runGatekeeperWithEvidence(
 	broker.expireLocked(broker.now().UTC())
 	liveRef := broker.claimRefByTool[response.contextToolUseRef]
 	live := broker.claimsByToolRef[liveRef]
-	if live == nil || live.contextTurnRef != response.contextTurnRef || live.conflictCode != "" || live.executionRootRef == "" {
+	valid := live != nil && live.contextTurnRef == response.contextTurnRef && live.conflictCode == "" && live.executionRootRef != ""
+	if source != nil {
+		valid = source.stillBound()
+	}
+	if !valid {
 		response.Envelope.Gatekeeper.Disposition = "escalate"
 		response.Envelope.Gatekeeper.ErrorCode = stringPointer("execution-context-ended")
 		return "escalate", decision.EvidenceID, nil
@@ -547,6 +554,10 @@ func localGatekeeperTarget(target operationTarget) gatekeeperLocalTarget {
 func clearGatekeeperLocalRequest(request *gatekeeperLocalRequest) {
 	if request == nil {
 		return
+	}
+	if request.HarnessSnapshot != nil {
+		clear(request.HarnessSnapshot.Data)
+		request.HarnessSnapshot = nil
 	}
 	clear(request.Prompt)
 	request.Prompt = nil

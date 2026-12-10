@@ -93,7 +93,42 @@ makes it ambiguous for its remaining lifetime. Missing observations and
 unreachable sockets give an unresolved result. Check `accepted` and
 `error_code` in the JSON response.
 
-This receiver has a dedicated fixture socket and no credential, signing,
-Gatekeeper or Gateway operations. Production agy approval would require a
-separately verified source of user intent and a protected binding to the
-operation. To end a run, stop the receiver and remove the disposable hooks.
+This receiver only tests attribution. Stop the receiver and remove the
+disposable hooks after a run.
+
+## Managed approval evidence for direct agy requests
+
+Both Antigravity entry points use the same adapter. It takes the complete
+`lastUserInput` received by the native harness, including text supplied by
+its host. Codex and agy each decode native events into a session, lifecycle
+phase, user message and tool context. Core obtains the pending operation
+separately from the requester. Both sources feed the existing Gatekeeper
+policy, Core signature and Gateway verification.
+
+To opt in on macOS, configure Core's existing `serve` mode with
+`--agy-session-root` pointing to the native brain directory and one
+`--agy-runtime <CDHash>=<absolute-executable-path>` per approved build.
+Register standalone and bundled executables independently. A new build
+needs a matching pin. Keep the existing managed worker, requester, model and
+authority configuration. The distributed installer does not add these pins.
+
+Configure the native `SessionStart`, `PreInvocation`, `PreToolUse`,
+`PostToolUse` and `Stop` hooks. All invoke the exact managed worker directly:
+
+```sh
+'/absolute/path/to/beholder-e1-pretool-hook' --harness agy --core-socket '/absolute/path/to/core.sock'
+```
+
+Use the native `run_command` matcher for the two tool hooks. The remaining
+events use command hooks without a matcher. The worker has to run as a
+direct child of the pinned runtime. On the managed path it relays private
+evidence to Core. Keep its native hook response on stdout.
+
+Core checks the native user turn and shell command against the session's
+`transcript_full.jsonl`, then binds the direct requester through kernel
+process ancestry. The model can retrieve the frozen original transcript
+up to the observed tool invocation. Signed permits bind the requester and
+the digest of the exact outbound operation. Missing observations, concurrent
+tool ambiguity, a changed transcript prefix, or an ended execution during
+review preserve interactive approval. This prototype covers direct `may`
+requests under `run_command`; SSH and Git retain their existing bindings.

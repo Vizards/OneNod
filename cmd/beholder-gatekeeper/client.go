@@ -364,7 +364,7 @@ func (service *gatekeeperService) decide(request localDecisionRequest) localDeci
 	if request.Mode == "shadow-submit" {
 		return service.submitShadowDecision(request, started, response)
 	}
-	capture, _ := openTranscriptCapture(request.TranscriptPath)
+	capture, _ := openDecisionCapture(request)
 	if capture != nil {
 		capture.deadline = request.decisionDeadline
 		defer capture.close()
@@ -482,6 +482,11 @@ func applyModelResult(response *localDecisionResponse, result modelCallResult) {
 
 func cloneLocalDecisionRequest(request localDecisionRequest) localDecisionRequest {
 	copy := request
+	if request.HarnessSnapshot != nil {
+		snapshot := *request.HarnessSnapshot
+		snapshot.Data = append([]byte(nil), snapshot.Data...)
+		copy.HarnessSnapshot = &snapshot
+	}
 	copy.Prompt = append([]byte(nil), request.Prompt...)
 	copy.ToolInput = append(json.RawMessage(nil), request.ToolInput...)
 	copy.Evidence = append(json.RawMessage(nil), request.Evidence...)
@@ -536,7 +541,7 @@ func (service *gatekeeperService) submitShadowDecision(
 		clearLocalDecisionRequest(&request)
 		return response
 	}
-	capture, err := openTranscriptCapture(request.TranscriptPath)
+	capture, err := openDecisionCapture(request)
 	if err != nil {
 		<-service.semaphore
 		code := "related-context-unavailable"
@@ -647,7 +652,7 @@ func (service *gatekeeperService) submitShadowDecision(
 }
 
 func validOutcomeRequest(request localDecisionRequest) bool {
-	return request.SchemaVersion == gatekeeperWireSchemaVersion && request.Mode == "outcome" &&
+	return request.HarnessSnapshot == nil && request.SchemaVersion == gatekeeperWireSchemaVersion && request.Mode == "outcome" &&
 		safeRecordLabel(request.RequestID) && len(request.RequestID) <= 96 && request.HumanOutcome != nil &&
 		request.HumanOutcome.EvidenceID == request.RequestID && validHumanOutcome(*request.HumanOutcome) &&
 		len(request.Prompt) == 0 && absentRawJSON(request.ToolInput) && request.TranscriptPath == "" &&
@@ -662,7 +667,7 @@ func absentRawJSON(value json.RawMessage) bool {
 }
 
 func validTelemetryRequest(request localDecisionRequest) bool {
-	if request.SchemaVersion != gatekeeperWireSchemaVersion || request.Mode != "telemetry" ||
+	if request.HarnessSnapshot != nil || request.SchemaVersion != gatekeeperWireSchemaVersion || request.Mode != "telemetry" ||
 		!safeRecordLabel(request.RequestID) || len(request.RequestID) > 96 || len(request.Prompt) != 0 ||
 		len(request.ToolInput) != 0 || request.TranscriptPath != "" || request.CWD != "" ||
 		len(request.Evidence) == 0 || !json.Valid(request.Evidence) ||
@@ -1149,7 +1154,7 @@ func fallbackSourceContextEvidence(
 			CoreBinarySHA256: request.CoreBinarySHA256,
 		},
 		TranscriptSnapshot: transcriptSnapshot{
-			Source: "codex-session-jsonl", TaskID: codexTaskID(request.TranscriptPath),
+			Source: request.snapshotSource(), TaskID: codexTaskID(request.TranscriptPath),
 		},
 		Candidates: []contextCandidate{}, CandidateSummary: []contextCandidateSummary{},
 		SelectionMetrics: metrics, ProcessEnvironment: []evidenceEnvironmentEntry{},
@@ -1491,6 +1496,10 @@ func clearLocalDecisionRequest(request *localDecisionRequest) {
 	clear(request.Evidence)
 	request.Evidence = nil
 	request.CoreBinarySHA256 = ""
+	if request.HarnessSnapshot != nil {
+		clear(request.HarnessSnapshot.Data)
+		request.HarnessSnapshot = nil
+	}
 	request.TranscriptPath = ""
 	request.CWD = ""
 	request.ActualRequest.TargetID = ""

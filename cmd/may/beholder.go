@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Vizards/OneNod/cmd/may/internal/beholdercontext"
 )
 
 const (
@@ -298,8 +300,14 @@ func observeBeholderDirectRequest(
 	configurations ...cliConfig,
 ) beholderObservation {
 	threadID := os.Getenv("CODEX_THREAD_ID")
-	if deps.beholder == nil || !safeBeholderToken(threadID, 8, 128) {
+	if deps.beholder == nil {
 		return beholderObservation{}
+	}
+	if !safeBeholderToken(threadID, 8, 128) {
+		if !beholdercontext.HasAgyAncestor() {
+			return beholderObservation{}
+		}
+		threadID = ""
 	}
 	canonical, err := canonicalJSON(body)
 	if err != nil {

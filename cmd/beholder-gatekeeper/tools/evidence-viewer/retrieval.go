@@ -151,7 +151,7 @@ func inspectRetrieval(bundle string, m manifest, source sourceAuditRecord, prima
 	}
 	fail := func(code string) { out.Errors = append(out.Errors, "retrieval-"+code) }
 	r := source.Retrieval
-	if r == nil || !((r.SchemaVersion == 1 && r.StorageFormat == "") || (r.SchemaVersion == 2 && r.StorageFormat == retrieval.IndexedFormat)) || r.PrefetchedHistory || r.GeneratedSummary || r.SessionFile != "07-session-snapshot.jsonl" || r.RequestFile != "08-retrieval-request.json" || r.ToolsSHA256 != hashBytes(retrieval.Tools()) {
+	if r == nil || !((r.SchemaVersion == 1 && r.StorageFormat == "") || (r.SchemaVersion == 2 && (r.StorageFormat == retrieval.IndexedFormat || r.StorageFormat == retrieval.AgyIndexedFormat))) || r.PrefetchedHistory || r.GeneratedSummary || r.SessionFile != "07-session-snapshot.jsonl" || r.RequestFile != "08-retrieval-request.json" || r.ToolsSHA256 != hashBytes(retrieval.Tools()) {
 		fail("source-contract-invalid")
 		return
 	}
@@ -172,7 +172,7 @@ func inspectRetrieval(bundle string, m manifest, source sourceAuditRecord, prima
 		}
 		info, statErr := file.Stat()
 		if statErr == nil {
-			store, err = retrieval.Freeze(context.Background(), io.NewSectionReader(file, 0, info.Size()), string(request), m.EvidenceID)
+			store, err = retrieval.FreezeFormat(context.Background(), r.StorageFormat, io.NewSectionReader(file, 0, info.Size()), string(request), m.EvidenceID)
 		} else {
 			err = statErr
 		}

@@ -34,6 +34,24 @@ type processEvidence struct {
 	ExecutablePathsStored bool     `json:"executable_paths_stored"`
 }
 
+// HasAgyAncestor selects the local Core transport. Core independently checks
+// the peer's ancestry, executable signature, session and native hook receipts.
+func HasAgyAncestor() bool {
+	pid := os.Getppid()
+	for depth := 0; pid > 1 && depth < maximumHookAncestryDepth; depth++ {
+		node, err := inspectHookProcess(pid)
+		if err != nil || node.ParentPID == pid {
+			return false
+		}
+		switch filepath.Base(node.Path) {
+		case "agy", "antigravity":
+			return true
+		}
+		pid = node.ParentPID
+	}
+	return false
+}
+
 func captureHookProcessEvidence(pid int) (processEvidence, error) {
 	evidence := processEvidence{
 		AncestryRefs:          []string{},

@@ -120,7 +120,8 @@ func run(args []string, stdin io.Reader, stdout io.Writer) {
 	if probeSocket != "" {
 		record.SessionRef = hashRef("session", event.SessionID)
 		record.HookEventName = event.Phase
-		record.ContextRelayed = relayProbe(probeSocket, event)
+		event.Context = nil // Metadata-only probe protocol.
+		record.ContextRelayed = relayEvent(probeSocket, "harness-hook", event)
 		if !record.ContextRelayed {
 			record = fail(record, "probe-relay-failed")
 		}
@@ -133,27 +134,36 @@ func run(args []string, stdin io.Reader, stdout io.Writer) {
 		}
 		return
 	}
-	// The authority-bearing protocol requires evidence from a protected prompt.
-	// A native tool notification alone cannot enter that protocol.
-	if event.protectedContext == nil {
-		writeHookResult(resultPath, fail(record, "unsupported-approval-evidence"))
-		fmt.Fprintln(stdout, "{}")
+	if event.Harness == "agy" {
+		record.HookEventName = event.Context.EventName
+		record.SessionRef = hashRef("session", event.SessionID)
+		record.ContextRelayed = coreSocket != "" && relayEvent(coreSocket, "harness-evidence", event)
+		if !record.ContextRelayed {
+			record = fail(record, "core-context-relay-failed")
+		}
+		writeHookResult(resultPath, record)
+		if event.Phase == "tool-start" {
+			fmt.Fprintln(stdout, `{"decision":"allow"}`)
+		} else {
+			fmt.Fprintln(stdout, "{}")
+		}
 		return
 	}
-	runManagedCodexHook(*event.protectedContext, coreSocket, resultPath, record, stdout)
+	runManagedCodexHook(event, coreSocket, resultPath, record, stdout)
 }
 
-func runManagedCodexHook(input hookInput, coreSocket, resultPath string, record hookRecord, stdout io.Writer) {
-	record.HookEventName = input.HookEventName
+func runManagedCodexHook(event harnessEvent, coreSocket, resultPath string, record hookRecord, stdout io.Writer) {
+	input := event.Context
+	record.HookEventName = input.EventName
 	record.Model = input.Model
 	record.PermissionMode = input.PermissionMode
-	record.SessionRef = hashRef("session", input.SessionID)
+	record.SessionRef = hashRef("session", event.SessionID)
 	record.TurnRef = hashRef("turn", input.TurnID)
-	if input.ToolUseID != "" {
-		record.ToolUseRef = hashRef("tool-use", input.ToolUseID)
+	if event.ToolID != "" {
+		record.ToolUseRef = hashRef("tool-use", event.ToolID)
 	}
 	var exactToolInput json.RawMessage
-	if input.HookEventName == "PreToolUse" {
+	if input.EventName == "PreToolUse" {
 		command, normalizedToolName, ok := hookToolCommand(input.ToolName, input.ToolInput)
 		if !ok {
 			writeHookResult(resultPath, fail(record, "invalid-hook-input"))
@@ -183,7 +193,7 @@ func runManagedCodexHook(input hookInput, coreSocket, resultPath string, record 
 		return
 	}
 	record.MetadataThreadRef = hashRef("thread", metadataID)
-	record.SessionMetadataMatched = input.SessionID == metadataID
+	record.SessionMetadataMatched = event.SessionID == metadataID
 	record.CWDRelation = cwdRelation(metadataCWD, input.CWD)
 	if !record.SessionMetadataMatched {
 		writeHookResult(resultPath, fail(record, "hook-evidence-conflict"))
@@ -192,7 +202,7 @@ func runManagedCodexHook(input hookInput, coreSocket, resultPath string, record 
 	}
 	if coreSocket != "" {
 		var relayErr error
-		_, relayErr = relayHookContext(coreSocket, input, exactToolInput, record.ToolInputFeatures)
+		_, relayErr = relayHookContext(coreSocket, event, exactToolInput, record.ToolInputFeatures)
 		if relayErr != nil {
 			clear(exactToolInput)
 			input.Prompt = ""
@@ -284,32 +294,33 @@ type hookRelayResponse struct {
 
 func relayHookContext(
 	coreSocket string,
-	input hookInput,
+	event harnessEvent,
 	exactToolInput json.RawMessage,
 	features toolInputFeatures,
 ) (string, error) {
+	input := event.Context
 	request := hookRelayRequest{SchemaVersion: hookRelaySchemaVersion}
 	observedAt := time.Now().UTC().Format(time.RFC3339Nano)
-	switch input.HookEventName {
+	switch input.EventName {
 	case "UserPromptSubmit":
 		prompt := []byte(input.Prompt)
 		defer clear(prompt)
 		request.Kind = "prompt-observation"
 		request.Prompt = &hookPromptObservation{
-			SessionID: input.SessionID, TurnID: input.TurnID,
+			SessionID: event.SessionID, TurnID: input.TurnID,
 			TranscriptPath: input.TranscriptPath, CWD: input.CWD,
-			HookEventName: input.HookEventName, Model: input.Model,
+			HookEventName: input.EventName, Model: input.Model,
 			PermissionMode: input.PermissionMode, ObservedAt: observedAt, Prompt: prompt,
 		}
 	case "PostToolUse", "Stop", "Interrupt", "SessionEnd":
 		request.Kind = "execution-lifecycle"
-		request.Lifecycle = &hookLifecycleObservation{SessionID: input.SessionID, TurnID: input.TurnID, ToolUseID: input.ToolUseID, TranscriptPath: input.TranscriptPath, Event: input.HookEventName, Terminal: terminalToolResponse(input.ToolResponse)}
+		request.Lifecycle = &hookLifecycleObservation{SessionID: event.SessionID, TurnID: input.TurnID, ToolUseID: event.ToolID, TranscriptPath: input.TranscriptPath, Event: input.EventName, Terminal: input.Terminal}
 	case "PreToolUse":
 		request.Kind = "host-observation"
 		request.Host = &hookHostObservation{
-			SessionID: input.SessionID, TurnID: input.TurnID, ToolUseID: input.ToolUseID,
+			SessionID: event.SessionID, TurnID: input.TurnID, ToolUseID: event.ToolID,
 			TranscriptPath: input.TranscriptPath, CWD: input.CWD,
-			HookEventName: input.HookEventName, ToolName: input.ToolName,
+			HookEventName: input.EventName, ToolName: input.ToolName,
 			Model: input.Model, PermissionMode: input.PermissionMode, ObservedAt: observedAt,
 			ToolInput: exactToolInput, ToolInputFeatures: features,
 		}
@@ -330,7 +341,7 @@ func relayHookContext(
 		response.SchemaVersion != hookRelaySchemaVersion || !response.Accepted || response.ErrorCode != nil {
 		return "", errors.New("Core rejected hook context")
 	}
-	if input.HookEventName == "PreToolUse" {
+	if input.EventName == "PreToolUse" {
 		if !validToolRef(response.ToolRef) {
 			return "", errors.New("Core omitted tool reference")
 		}
