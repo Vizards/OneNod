@@ -34,3 +34,66 @@ installed bytes and Core worker pin. Keep an independent disable path and restor
 the prior disabled state if installation or startup fails. Private deployment
 configuration, transcripts, authority keys and observations do not belong in a
 release artifact.
+
+## Cross-harness observation prototype (macOS)
+
+The worker accepts a native event on stdin. The default adapter is `codex`.
+`--harness agy` selects the Antigravity adapter for both CLI and ACP. Hosts
+that preserve Antigravity workspace hooks can use the same configuration. The
+event sent to the fixture contains the harness, lifecycle phase, session ID
+and optional tool-call ID. Managed Codex evidence still goes through the
+existing transcript, process and Core checks.
+
+With a private directory in a disposable workspace, build the two binaries
+from the repository root and run the receiver in a separate terminal:
+
+```sh
+go -C cmd/may build -o "$fixture/beholder-e1-pretool-hook" .
+go -C cmd/beholder-core build -o "$fixture/e1-beholder-core" .
+"$fixture/e1-beholder-core" --mode harness-serve --socket "$fixture/core.sock" \
+  --probe-worker "$fixture/beholder-e1-pretool-hook" \
+  --probe-runtime "agy=$standalone_agy" --probe-runtime "agy=$bundled_agy"
+```
+
+Set `fixture` to an existing absolute directory with mode 0700. Set the
+runtime variables to the actual executable paths. Add `--probe-runtime
+"codex=$codex_runtime"` to observe Codex on the same socket. The receiver
+resolves symlinks at startup. Refresh its runtime registrations if an update
+changes the executable path.
+
+For an agy workspace, put the following group in `.agents/hooks.json`.
+Replace `/path/to/fixture` with the shell-quoted absolute paths as needed.
+Both the direct CLI and the Lody project must open that workspace and load
+its hooks. The native pre-tool reply delegates the command to agy's ordinary
+permission checks.
+
+```json
+{
+  "onenod-probe": {
+    "PreToolUse": [{
+      "matcher": "run_command",
+      "hooks": [{"type": "command", "command": "'/path/to/fixture/beholder-e1-pretool-hook' --harness agy --probe-socket '/path/to/fixture/core.sock'", "timeout": 5}]
+    }],
+    "PostToolUse": [{
+      "matcher": "run_command",
+      "hooks": [{"type": "command", "command": "'/path/to/fixture/beholder-e1-pretool-hook' --harness agy --probe-socket '/path/to/fixture/core.sock'", "timeout": 5}]
+    }]
+  }
+}
+```
+
+From each session's shell tool, run `e1-beholder-core --mode harness-probe
+--socket /path/to/fixture/core.sock` using the built binary. The request takes
+no source-session argument. The receiver finds the nearest registered runtime
+in the Unix peer's kernel ancestry, checks its PID and start time, then looks
+for an open tool in that session. A match reports the session and runtime
+references. It establishes session-level correlation only. Active observations
+expire after five minutes. A second session observed on one live runtime
+makes it ambiguous for its remaining lifetime. Missing observations and
+unreachable sockets give an unresolved result. Check `accepted` and
+`error_code` in the JSON response.
+
+This receiver has a dedicated fixture socket and no credential, signing,
+Gatekeeper or Gateway operations. Production agy approval would require a
+separately verified source of user intent and a protected binding to the
+operation. To end a run, stop the receiver and remove the disposable hooks.

@@ -262,6 +262,9 @@ func handleBrokerConnectionWithTransport(
 			peer.Nodes[0].RealUID != broker.allowedUID) {
 		return "", brokerConnectionFailure{code: "peer-uid-mismatch"}
 	}
+	if broker.harnessFixture != nil {
+		return broker.harnessFixture.handle(connection, peer)
+	}
 	decoder := json.NewDecoder(io.LimitReader(connection, maximumWireSize+1))
 	decode := observation.begin("request-decode", deadline, deadlineAt)
 	err = decoder.Decode(&request)
