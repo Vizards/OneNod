@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	workerGatekeeperVersion = "beholder-worker-context-v1"
+	workerGatekeeperVersion = "beholder-worker-context-v2"
 	workerConfigPath        = "/Library/Application Support/Beholder/config/worker-context.json"
 )
 
@@ -56,14 +56,12 @@ func runWorkerServe(socketPath, recordPath, evidenceRoot string, aliases map[str
 	config.Retrieval.Enabled = true
 	config.Invocation.TimeoutMS = 30000
 	config.Invocation.MaximumConcurrency = 5
-	config.Comparison.TimeoutMS = 180000
-	config.Comparison.MaximumParallelPairs = 2
 	config.Provider.Name = "Beholder Worker"
 	service := &gatekeeperService{
 		config: config, configSHA256: workerConfigSHA256,
 		targetAliases: aliases, records: records, evidence: evidence,
 		semaphore: make(chan struct{}, 5), waitingSlots: make(chan struct{}, 5),
-		comparisonSemaphore: make(chan struct{}, 2), binarySHA256: binarySHA,
+		binarySHA256: binarySHA,
 		policySHA256: gatekeeperPolicySHA256(), buildInput: buildRetrievalDecisionInput,
 		workerMayPath: workerConfig.MayPath, workerMaySHA256: workerConfig.MaySHA256,
 		workerMayHome: workerConfig.UserHome, workerGatewayOrigin: workerConfig.GatewayOrigin,

@@ -68,11 +68,18 @@ type retrievalToolAudit struct {
 
 var retrievalRoundPattern = regexp.MustCompile(`^round-thinking-(disabled|enabled)-(00[1-9]|01[0-9]|02[0-4])-(request|response|tools)\.json$`)
 
+const singleDecisionVersion = "e2-authoritative-dogfood-v35"
+
 func retrievalVersion(version string) bool {
-	return version == "e2-authoritative-dogfood-v33" || version == "e2-authoritative-dogfood-v34" || workerContextVersion(version)
+	return version == "e2-authoritative-dogfood-v33" || version == "e2-authoritative-dogfood-v34" || version == singleDecisionVersion || workerContextVersion(version)
 }
 
-func workerContextVersion(version string) bool { return version == "beholder-worker-context-v1" }
+const singleWorkerVersion = "beholder-worker-context-v2"
+
+func workerContextVersion(version string) bool {
+	return version == "beholder-worker-context-v1" || version == singleWorkerVersion
+}
+
 func validRetrievalStage(name string, base []string) bool {
 	return slices.Contains(base, name) || name == "07-session-snapshot.jsonl" || name == "08-retrieval-request.json" || retrievalRoundPattern.MatchString(name)
 }

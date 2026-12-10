@@ -1,4 +1,4 @@
-# Beholder v34 runtime candidate
+# Beholder v35 runtime candidate
 
 This module contains the experimental Beholder approval integration shipped
 inside the authenticated native OneNod archive. Its presence does not enable
@@ -31,8 +31,7 @@ still-running result as completion.
 
 Each admission captures an immutable file prefix, including its original line
 numbers. Query cursors bind both the source digest and the request identity.
-Parallel calls and the two model variants share only immutable records, with
-independent queries and continuation messages. Ordinary records are delivered
+Parallel tool reads use the same immutable snapshot. Ordinary records are delivered
 whole; oversized records use lossless Unicode paging. Invalid JSON lines are
 retained as opaque runtime records with a parse diagnostic. The model selects
 what to read and when to stop. Native tool results and the complete preceding
@@ -45,8 +44,7 @@ never loads a complete transcript or oversized record into memory. Compact
 payload JSON normalizes string escapes while preserving object member order;
 `raw_event` retains the exact original bytes. Index metadata strings are bounded
 to 4 KiB; larger labels get a visible parse diagnostic and remain available in
-the original record. Both variants keep their shared snapshot alive until the
-last reader finishes; temporary files are then removed. The durable original
+the original record. Gatekeeper removes temporary files when the decision finishes. The durable original
 snapshot remains in private evidence. Disk capacity and the total deadline
 still limit collection; this does not promise arbitrarily large files can be
 indexed within 30 seconds.
@@ -78,10 +76,11 @@ the evidence viewer. Citations remain optional diagnostics and do not add an
 authorization gate; a delivered reference does not prove the model interpreted
 it correctly or read every page of an oversized record.
 
-Thinking-enabled runs afterward for observation, over the same snapshot and
-initial input, with its own retrieval choices and a 180-second budget. At most
-two observations run concurrently; saturation records a skipped observation
-instead of queuing more retained snapshots or delaying primary authority.
+Each DeepSeek approval runs one thinking-disabled decision. A tool call takes
+another provider round to return its result to the model. Schema 3 manifests
+record this decision and its rounds. The viewer still verifies the paired
+stages in historical schema 2 manifests. Existing R19 profiles load with
+their original fingerprints, including profiles that configured an observer.
 
 Evidence stores the source prefix, original request, exact requests/responses,
 tool results and local latency for every round. The viewer checks continuation
@@ -113,7 +112,7 @@ turn anchor. Known repository and runtime context keep their source labels.
 The evidence viewer uses the original schema when replaying older captures.
 
 Compact-input R15 helpers remain for offline regression fixtures. They cannot
-load as the v34 production profile, and a retrieval-configured model call cannot
+load as the v35 production profile, and a retrieval-configured model call cannot
 silently fall back to the compact request path. Historical compact benchmarks
 do not measure this retrieval profile; the new tests exercise its native loop,
 parallel reads, snapshot isolation, failure fallback and evidence replay.

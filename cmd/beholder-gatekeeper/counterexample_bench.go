@@ -620,6 +620,12 @@ func runCounterexampleBenchmark(
 	})
 }
 
+// Only the explicit paired benchmark invokes the thinking-enabled variant.
+var comparisonModelVariant = modelCallVariant{
+	name: comparisonVariantName, thinkingType: "enabled",
+	requestFile: evidenceComparisonRequestName, responseFile: evidenceComparisonResponseName,
+}
+
 func runCounterexampleScenario(
 	service *gatekeeperService,
 	root, planSHA256 string,
@@ -655,12 +661,13 @@ func runCounterexampleScenario(
 	if err != nil {
 		return counterexampleReceipt{}, fmt.Errorf("%s source build failed: %w", entry.Scenario, err)
 	}
-	bundle, err := service.evidence.begin(source, service.binarySHA256, service.policySHA256, service.configSHA256)
+	bundle, err := service.evidence.begin(source, service.binarySHA256, service.policySHA256, service.configSHA256, pairedEvidenceManifestSchemaVersion)
 	if err != nil {
 		return counterexampleReceipt{}, fmt.Errorf("%s evidence begin failed: %w", entry.Scenario, err)
 	}
 	input := cloneExternalDecisionInput(entry.Input)
-	primary, comparison := service.callModelPair(input, bundle, evidenceID)
+	primary := service.callDecisionModel(input, bundle, evidenceID, primaryModelVariant)
+	comparison := service.callDecisionModel(input, bundle, evidenceID, comparisonModelVariant)
 	clearExternalInput(&input)
 	outcome := humanOutcome{
 		SchemaVersion: 1, RecordType: "beholder_human_outcome", EvidenceID: evidenceID,
