@@ -12,6 +12,7 @@ type agyCallReceipt struct {
 	args   json.RawMessage
 	result json.RawMessage
 	failed bool
+	ended  bool
 }
 
 // agy omits call IDs in its planner JSONL. The native hooks carry both
@@ -37,14 +38,14 @@ func (s *nativeSession) observeAgyCall(event harnessEvent) bool {
 		s.agyCalls[step] = &agyCallReceipt{id: event.ToolID, name: c.ToolName, args: c.ToolInput}
 		return true
 	}
-	if call == nil || call.id != event.ToolID || call.name != c.ToolName || !sameArguments(call.args, c.ToolInput) || call.result != nil || !json.Valid(c.Result) {
+	if call == nil || call.id != event.ToolID || call.name != c.ToolName || !sameArguments(call.args, c.ToolInput) || call.ended || (len(c.Result) > 0 && !json.Valid(c.Result)) {
 		return false
 	}
 	s.historyBytes += len(c.Result)
 	if s.historyBytes > maxNativeSnapshot {
 		return false
 	}
-	call.result, call.failed = c.Result, c.Failed
+	call.result, call.failed, call.ended = c.Result, c.Failed, true
 	return true
 }
 
@@ -107,8 +108,17 @@ func agyHistory(raw []byte, s *nativeSession, id string, c nativeApprovalContext
 				}
 			}
 		}
-		if call := s.agyCalls[i]; call != nil && call.result != nil {
-			rows = append(rows, historyRecord{Kind: "result", ID: call.id, Output: call.result, Failed: call.failed, Time: r.Created})
+		if call := s.agyCalls[i]; call != nil && call.ended {
+			output := call.result
+			if len(output) == 0 {
+				// ACP can acknowledge a completed call without repeating its output.
+				// Use only the terminal row at the step named by both native hooks.
+				if r.Index == nil || *r.Index != i || r.Type != "GENERIC" || r.Source != "MODEL" || r.Status != "DONE" || call.failed || r.Content == "" {
+					return nativeTranscript{}, errHistory
+				}
+				output, _ = json.Marshal(r.Content)
+			}
+			rows = append(rows, historyRecord{Kind: "result", ID: call.id, Output: output, Failed: call.failed, Time: r.Created})
 		}
 	}
 	if !pendingMatched {
