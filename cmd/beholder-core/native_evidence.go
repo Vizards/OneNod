@@ -351,7 +351,8 @@ func (b *broker) admitNative(store *nativeEvidenceStore, peer processChain, nonc
 		}
 	}
 	r.approvalSource = &approvalSource{snapshot: snapshot, stillBound: func() bool {
-		if store.sessions[key] != s || s.conflict || s.generation != generation || !b.processAlive(peer.Nodes[0]) || !b.processAlive(execution) || !b.processAlive(runtime) || b.now().Sub(tool.opened) > 5*time.Minute {
+		if store.sessions[key] != s || s.conflict || s.generation != generation || s.active[id] != tool ||
+			!b.processAlive(peer.Nodes[0]) || !b.processAlive(execution) || !b.processAlive(runtime) || b.now().Sub(tool.opened) > 5*time.Minute {
 			return false
 		}
 		data, f, n, err := store.readTurn(s, tool.event, b.allowedUID)
