@@ -5,6 +5,48 @@ import { isAbsolute } from "node:path";
 
 export const name = "onenod-dsh";
 
+// Read the exact agent-owned session at PreToolUse, before execution. Never
+// open a path selected from a workspace shared by multiple runtimes.
+function sessionHistory(session) {
+  const records = [];
+  let bytes = 0;
+  function append(record) {
+    bytes += Buffer.byteLength(JSON.stringify(record));
+    if (bytes > 1024 * 1024) throw new Error("DSH history exceeds snapshot limit");
+    records.push(record);
+  }
+  const end = session.seq;
+  for (let i = 0; i < end; i++) {
+    const event = session.eventAt(i);
+    const data = event.data;
+    const time = new Date(event.time).toISOString();
+    switch (event.type) {
+      case "user/message":
+        if (data.source?.kind === "user") {
+          if (!data.content.every(b => b.type === "text")) throw new Error("unsupported user submission");
+          append({kind: "user", text: data.content.map(b => b.text).join(""), time});
+        }
+        break;
+      case "assistant/message":
+        for (const b of data.message.content) {
+          if (b.type === "text" && b.text) append({kind: "assistant", text: b.text, time});
+        }
+        break;
+      case "tool/call":
+        append({kind: "call", id: data.callId, name: data.name,
+          arguments: data.arguments, time});
+        break;
+      case "tool/result":
+        for (const b of data.message.content) {
+          if (b.type !== "tool-result") throw new Error("unsupported DSH tool result");
+          append({kind: "result", id: b.toolCallId, output: b.content, failed: b.isError, time});
+        }
+        break;
+    }
+  }
+  return records;
+}
+
 export function apply(ctx, { worker, socket }) {
   if (!isAbsolute(worker) || !isAbsolute(socket)) throw new Error("OneNod requires absolute worker and socket paths");
   process.env.ONENOD_HARNESS_OBSERVATION = "1";
@@ -47,9 +89,13 @@ export function apply(ctx, { worker, socket }) {
     return next();
   });
   ctx.on("tools/pre-execute", async (exec, next) => {
-    if (exec.name === "bash") await observe(exec.agent, "tool-start", {
-      tool_id: exec.callId, tool_name: exec.name, tool_input: exec.arguments,
-    });
+    if (exec.name === "bash" && exec.agent) {
+      let history;
+      try { history = sessionHistory(exec.agent.session); } catch { history = []; }
+      await observe(exec.agent, "tool-start", {
+        tool_id: exec.callId, tool_name: exec.name, tool_input: exec.arguments, history,
+      });
+    }
     return next();
   });
   ctx.on("tools/post-execute", async (exec, _result, next) => {

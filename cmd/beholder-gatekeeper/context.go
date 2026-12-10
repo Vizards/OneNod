@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/Vizards/OneNod/cmd/beholder-gatekeeper/internal/modelcontract"
 	"io"
 	"net/url"
 	"os"
@@ -19,6 +18,9 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Vizards/OneNod/cmd/beholder-gatekeeper/internal/modelcontract"
+	"github.com/Vizards/OneNod/cmd/beholder-gatekeeper/internal/retrieval"
 )
 
 const (
@@ -140,7 +142,7 @@ func (request localDecisionRequest) validTranscriptSource() bool {
 		return filepath.IsAbs(request.TranscriptPath)
 	}
 	snapshot := request.HarnessSnapshot
-	return request.TranscriptPath == "" && (snapshot.Format == "agy-session-jsonl" || snapshot.Format == "native-hook-receipts-v1") && len(snapshot.Data) > 0 && len(snapshot.Data) <= 1024*1024
+	return request.TranscriptPath == "" && (snapshot.Format == "agy-session-jsonl" || retrieval.IsNativeHookSnapshot(snapshot.Format)) && len(snapshot.Data) > 0 && len(snapshot.Data) <= 1024*1024
 }
 
 func (request localDecisionRequest) snapshotSource() string {

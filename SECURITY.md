@@ -94,7 +94,8 @@ deployment confirmation. Its dogfooding limitations are explicit:
   the decision. Core checks the process lifetime, explicit turn and shell
   tool for standalone and embedded agy. A vendor signature and configured
   build pin supply additional evidence for production signing. It freezes
-  the observed native transcript prefix (up to 1 MiB), correlates a direct
+  visible messages and native tool calls and results at the shell invocation
+  (up to 1 MiB). It correlates a direct
   requester under that runtime, and rechecks the binding before signing.
   A shared runtime serving multiple session IDs is ineligible. Native hooks
   and same-user files still have the call-to-spawn limitations above. The
@@ -105,13 +106,15 @@ deployment confirmation. Its dogfooding limitations are explicit:
   pairs each native user submission with the matching primary transcript
   message. Intent includes the full text Claude received from the host.
   A protected Bash hook supplies the pending tool ID and arguments. The
-  model can retrieve the submitted text and that call. Assistant messages,
-  tool results and attachments are outside this evidence. A missing receipt,
+  model can retrieve visible assistant replies and completed tool exchanges
+  from the same primary transcript, indexed by Claude tool-use ID. The
+  adapter omits attachments and hidden reasoning. A missing receipt,
   an unsupported user content block, compacted history or ambiguous execution
   sends the request to interactive approval. The same-user file and
   call-to-spawn limitations also apply here.
 - The native DSH adapter observes fresh-session text tagged as user input by
-  DSH, plus its pending shell invocation. OneNod cannot identify the person
+  DSH, plus the visible conversation and tool exchanges in that agent’s
+  session at the pending shell invocation. OneNod cannot identify the person
   or program that submitted the message to the host. Core binds observations
   to the managed worker's immediate parent and the independently observed
   request process. Gatekeeper can evaluate an unregistered or unsigned

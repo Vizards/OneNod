@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Vizards/OneNod/cmd/beholder-gatekeeper/internal/retrieval"
 	"io"
 	"os"
 	"path/filepath"
@@ -289,7 +290,7 @@ func inspectBundle(root, evidenceID string, allIndex []indexRecord) bundleInspec
 				manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v15" ||
 				dualShadowVersion(manifestValue.GatekeeperVersion) {
 				fallbackSource := source.CollectorError != nil && strings.HasPrefix(*source.CollectorError, "evidence-")
-				nativeSnapshot := isRetrieval && source.LocalRequest.TranscriptPath == "" && (source.TranscriptSnapshot.Source == "agy-session-jsonl" || source.TranscriptSnapshot.Source == "native-hook-receipts-v1")
+				nativeSnapshot := isRetrieval && source.LocalRequest.TranscriptPath == "" && (source.TranscriptSnapshot.Source == "agy-session-jsonl" || retrieval.IsNativeHookSnapshot(source.TranscriptSnapshot.Source))
 				if !nativeSnapshot && (source.LocalRequest.Mode == "shadow" || source.LocalRequest.Mode == "shadow-submit" ||
 					source.LocalRequest.Mode == "authoritative") &&
 					(source.TranscriptSnapshot.TaskID == "" ||
@@ -308,7 +309,7 @@ func inspectBundle(root, evidenceID string, allIndex []indexRecord) bundleInspec
 					result.Errors = append(result.Errors, "transcript-snapshot-invalid")
 				}
 				validRetrievalBoundary := isRetrieval && (source.TranscriptSnapshot.CaptureBoundary == "file-prefix-at-request-admission" ||
-					(nativeSnapshot && source.TranscriptSnapshot.Source == "native-hook-receipts-v1" && source.TranscriptSnapshot.CaptureBoundary == "native-hook-receipts-at-tool-invocation"))
+					(nativeSnapshot && retrieval.IsNativeHookSnapshot(source.TranscriptSnapshot.Source) && source.TranscriptSnapshot.CaptureBoundary == "native-hook-receipts-at-tool-invocation"))
 				if (manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v12" ||
 					manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v13" ||
 					manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v14" ||

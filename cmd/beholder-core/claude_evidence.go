@@ -107,31 +107,71 @@ func verifyClaudeTranscript(raw []byte, s *nativeSession, e nativeApprovalContex
 	return next - 1, nil
 }
 
-// The indexed response-item encoding is shared with the existing retrieval
-// engine and records only the observed prompts and current invocation.
-func receiptSnapshot(harness string, s *nativeSession, toolID string, event nativeApprovalContext) (nativeTranscript, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	write := func(kind string, payload map[string]any) error {
-		return enc.Encode(map[string]any{"type": kind, "payload": payload})
-	}
-	for _, prompt := range s.prompts {
-		if err := write("turn_context", map[string]any{"turn_id": prompt.ID}); err != nil {
-			return nativeTranscript{}, err
+// Follow the main transcript in append order. A branched or partial chain
+// cannot establish which earlier tool output belongs to the current task.
+func claudeHistory(raw []byte, s *nativeSession) ([]historyRecord, error) {
+	var rows []historyRecord
+	// Attachments and bookkeeping can be sibling nodes of the next message.
+	// Track the nearest visible message through those rows. Only a fork in
+	// the actual conversation makes attribution ambiguous.
+	lastMessage := ""
+	ancestors := map[string]string{"": ""}
+	for line := range bytes.Lines(raw) {
+		var v struct {
+			claudeTranscriptRow
+			UUID, ParentUUID, Timestamp string
 		}
-		if err := write("response_item", map[string]any{"type": "message", "role": "user", "turn_id": prompt.ID, "source": harness + ".UserPromptSubmit",
-			"content": []map[string]string{{"type": "input_text", "text": prompt.Text}},
-		}); err != nil {
-			return nativeTranscript{}, err
+		if json.Unmarshal(line, &v) != nil {
+			return nil, errHistory
+		}
+		if v.IsSidechain {
+			continue
+		}
+		parent, known := ancestors[v.ParentUUID]
+		if v.UUID != "" {
+			if _, duplicate := ancestors[v.UUID]; duplicate || !known || v.SessionID != s.id {
+				return nil, errHistory
+			}
+			ancestors[v.UUID] = parent
+		}
+		if v.IsMeta || (v.Type != "assistant" && v.Type != "user") {
+			continue
+		}
+		if parent != lastMessage || v.UUID == "" || v.Message.Role != v.Type {
+			return nil, errHistory
+		}
+		lastMessage = v.UUID
+		ancestors[v.UUID] = v.UUID
+		var text string
+		if json.Unmarshal(v.Message.Content, &text) == nil {
+			rows = append(rows, historyRecord{Kind: v.Type, Text: text, Time: v.Timestamp})
+			continue
+		}
+		var blocks []struct {
+			Type, Text, ID, Name string
+			ToolUseID            string `json:"tool_use_id"`
+			Input, Content       json.RawMessage
+			IsError              bool `json:"is_error"`
+		}
+		if json.Unmarshal(v.Message.Content, &blocks) != nil {
+			return nil, errHistory
+		}
+		for _, b := range blocks {
+			r := historyRecord{Time: v.Timestamp}
+			switch {
+			case b.Type == "text" && b.Text != "":
+				r.Kind, r.Text = v.Type, b.Text
+			case v.Type == "assistant" && b.Type == "tool_use":
+				r.Kind, r.ID, r.Name, r.Arguments = "call", b.ID, b.Name, b.Input
+			case v.Type == "user" && b.Type == "tool_result":
+				r.Kind, r.ID, r.Output, r.Failed = "result", b.ToolUseID, b.Content, b.IsError
+			case v.Type == "assistant" && (b.Type == "thinking" || b.Type == "redacted_thinking" || b.Type == "text"):
+				continue
+			default:
+				return nil, errHistory
+			}
+			rows = append(rows, r)
 		}
 	}
-	if err := write("response_item", map[string]any{"type": "function_call", "name": event.ToolName, "call_id": toolID, "source": harness + ".PreToolUse", "arguments": event.ToolInput,
-		"coverage": "Harness-reported user submissions and this pending shell call. Assistant dialogue, tool outputs and attachments are outside this snapshot.",
-	}); err != nil {
-		return nativeTranscript{}, err
-	}
-	if buf.Len() > maxNativeSnapshot {
-		return nativeTranscript{}, errors.New("receipt-snapshot-too-large")
-	}
-	return nativeTranscript{Format: "native-hook-receipts-v1", Data: buf.Bytes()}, nil
+	return rows, nil
 }
