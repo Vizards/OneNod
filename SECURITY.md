@@ -38,7 +38,7 @@ or mismatched authorization creates an ordinary pending request for human
 review; it never grants access.
 
 The synchronous thinking-disabled decision is the only model result eligible
-for this authority. Any comparison decision is observability-only. Setting the
+for this authority. Setting the
 mode to `human-only` disables model authority and preserves the Passkey approval
 path. The root Core key and the Gateway deployment configuration are therefore
 part of the trusted computing base whenever this optional mode is enabled.
@@ -128,7 +128,7 @@ deployment confirmation. Its dogfooding limitations are explicit:
   original context through six read-only tools over one immutable request-time
   snapshot; no history is prefetched or summarized. Tools cannot open a new
   path, query another task or execute a command. Cursors bind the request and
-  snapshot; parallel calls and model variants do not share mutable query state.
+  snapshot; each tool call has independent query state.
   The model may nevertheless miss a human constraint, choose poor search terms,
   misread provenance or stop prematurely. Complete history delivery is not
   guaranteed, and messages appended after admission are outside this snapshot.
@@ -139,11 +139,11 @@ deployment confirmation. Its dogfooding limitations are explicit:
   transcript byte size alone no longer blocks model review. Search and paging
   use bounded buffers, and concurrent requests have separate frozen sources.
   Original snapshots remain durably stored; temporary derived files live until
-  both model variants finish. Total disk use and indexing time still grow with
+  the decision completes. Total disk use and indexing time still grow with
   history, and same-user files are not an independent authority. Exceeding
   these bounds or receiving malformed provider output retains PWA approval.
-  Thinking-enabled observation cannot change authority; it is skipped when its
-  separate capacity is full. Per-round evidence and replay expose retrieval
+  Each DeepSeek approval runs a single thinking-disabled decision.
+  Per-round evidence and replay expose retrieval
   behavior but cannot prove that a model decision is correct.
 - The provider's response `model` field is audit metadata and does not decide
   whether a result is accepted. It may differ from the configured request alias

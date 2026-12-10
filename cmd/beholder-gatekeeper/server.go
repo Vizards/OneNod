@@ -98,9 +98,6 @@ func serveGatekeeper(
 
 func handleGatekeeperConnection(connection *net.UnixConn, service *gatekeeperService) {
 	localDeadline := time.Duration(service.config.Invocation.TimeoutMS)*time.Millisecond + 5*time.Second
-	if comparisonDeadline := time.Duration(service.config.Comparison.TimeoutMS)*time.Millisecond + 5*time.Second; comparisonDeadline > localDeadline {
-		localDeadline = comparisonDeadline
-	}
 	_ = connection.SetDeadline(time.Now().Add(localDeadline))
 	decoder := json.NewDecoder(io.LimitReader(connection, maximumLocalWireSize+1))
 	var request localDecisionRequest

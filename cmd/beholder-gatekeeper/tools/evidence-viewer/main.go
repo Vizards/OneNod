@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -291,20 +292,23 @@ func loadManifest(root, evidenceID string) (string, manifest, error) {
 
 func validManifest(value manifest, evidenceID string) bool {
 	stageNames := evidenceStageNames
-	dualShadow := dualShadowVersion(value.GatekeeperVersion)
-	if authoritativeDogfoodVersion(value.GatekeeperVersion) {
-		stageNames = authoritativeDogfoodEvidenceStageNames
-	} else if dualShadow {
+	tagged := variantTaggedVersion(value.GatekeeperVersion)
+	paired := tagged && value.GatekeeperVersion != singleWorkerVersion && value.SchemaVersion == 2
+	single := (value.GatekeeperVersion == singleDecisionVersion || value.GatekeeperVersion == singleWorkerVersion) && value.SchemaVersion == 3
+	if paired {
 		stageNames = dualShadowEvidenceStageNames
+		if authoritativeDogfoodVersion(value.GatekeeperVersion) {
+			stageNames = authoritativeDogfoodEvidenceStageNames
+		}
 	}
-	validSchema := (!dualShadow && value.SchemaVersion == 1) || (dualShadow && value.SchemaVersion == 2)
+	validSchema := (!tagged && value.SchemaVersion == 1) || paired || single
 	if !validSchema || value.RecordType != "beholder_decision_evidence_manifest" ||
 		value.EvidenceID != evidenceID || value.SecretMaterialStored || (!retrievalVersion(value.GatekeeperVersion) && len(value.Files) != len(stageNames)) {
 		return false
 	}
 	if retrievalVersion(value.GatekeeperVersion) {
 		for name, digest := range value.Files {
-			if !validRetrievalStage(name, stageNames) || (digest != nil && !validSHA256(*digest)) {
+			if (single && strings.HasPrefix(name, "round-thinking-enabled-")) || !validRetrievalStage(name, stageNames) || (digest != nil && !validSHA256(*digest)) {
 				return false
 			}
 		}
@@ -334,7 +338,7 @@ func validManifest(value manifest, evidenceID string) bool {
 		(value.Files["02-model-request.json"] == nil || value.Files["03-model-response.json"] == nil) {
 		return false
 	}
-	if dualShadow && (value.State == "model-finalized" || value.State == "human-finalized") {
+	if paired && (value.State == "model-finalized" || value.State == "human-finalized") {
 		comparisonRequestName, comparisonResponseName := comparisonStageNames(value.GatekeeperVersion)
 		if value.Files[comparisonRequestName] == nil || value.Files[comparisonResponseName] == nil {
 			return false

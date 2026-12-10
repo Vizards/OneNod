@@ -30,14 +30,12 @@ func validRetrievalTestConfig() confirmedConfig {
 	c.Provider.UpstreamOrigin = "https://provider.example.invalid"
 	c.Authentication.OneNodReference = "op://Agent/fixture-provider/api_key"
 	c.Model.DisabledModels = nil
-	c.Model.PrimaryID, c.Comparison.ModelID = "deepseek-flash", "deepseek-flash"
+	c.Model.PrimaryID = "deepseek-flash"
 	c.Invocation.TimeoutMS, c.Comparison.TimeoutMS = 30000, 180000
-	c.Comparison.SaturationBehavior = "skip-observation"
 	c.Messages.ModelInputSchemaVersion = 1
 	c.Messages.TopLevelProvenanceDomains = []string{"pending_request"}
 	c.Messages.UserMessageOrder = "model-selected; newest-first by default"
 	c.Messages.LatestMessageIndexPointsToLast = false
-	c.Messages.ComparisonRule = retrievalComparisonRule
 	c.Response.AcceptValidDecisionOnNonStop = false
 	c.Response.AllowedEvidenceRefRoots = []string{"session", "request"}
 	c.Retrieval.Enabled = true
@@ -123,12 +121,10 @@ func TestRetrievalCitationDiagnosticsDoNotChangeAuthority(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, file := range []string{primaryModelVariant.responseFile, comparisonModelVariant.responseFile} {
-				body, err := os.ReadFile(filepath.Join(path, file))
-				var summary modelResponseEvidence
-				if err != nil || json.Unmarshal(body, &summary) != nil || !reflect.DeepEqual(summary.EvidenceRefDiagnostics, want) {
-					t.Fatal("citation diagnostics missing from private evidence", file, err)
-				}
+			body, err := os.ReadFile(filepath.Join(path, evidenceResponseName))
+			var summary modelResponseEvidence
+			if err != nil || json.Unmarshal(body, &summary) != nil || !reflect.DeepEqual(summary.EvidenceRefDiagnostics, want) {
+				t.Fatal("citation diagnostics missing from private evidence", err)
 			}
 		})
 	}
@@ -136,7 +132,7 @@ func TestRetrievalCitationDiagnosticsDoNotChangeAuthority(t *testing.T) {
 
 func TestRetrievalProductionUsesZeroHistoryAndPreservesParallelContinuation(t *testing.T) {
 	var mu sync.Mutex
-	initial := map[string][]byte{}
+	initialCalls := 0
 	calls := 0
 	s := retrievalServiceFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -155,7 +151,7 @@ func TestRetrievalProductionUsesZeroHistoryAndPreservesParallelContinuation(t *t
 		mu.Lock()
 		calls++
 		mu.Unlock()
-		if r.Header.Get("Authorization") != "Bearer fixture-gatekeeper-key-1234567890" || req.ToolChoice != "auto" || len(req.Tools) == 0 {
+		if req.Thinking.Type != "disabled" || r.Header.Get("Authorization") != "Bearer fixture-gatekeeper-key-1234567890" || req.ToolChoice != "auto" || len(req.Tools) == 0 {
 			t.Error("request contract changed")
 		}
 		if len(req.Messages) == 2 {
@@ -170,7 +166,7 @@ func TestRetrievalProductionUsesZeroHistoryAndPreservesParallelContinuation(t *t
 				t.Error("initial input not operation-only")
 			}
 			mu.Lock()
-			initial[req.Thinking.Type] = append([]byte(nil), req.Messages[1]...)
+			initialCalls++
 			mu.Unlock()
 			retrievalProviderReply(w, "tool_calls", retrievalCallsMessage("first"))
 			return
@@ -195,15 +191,15 @@ func TestRetrievalProductionUsesZeroHistoryAndPreservesParallelContinuation(t *t
 	})
 	req := retrievalFixtureRequest(t)
 	id := req.RequestID
-	out := s.decide(req)
+	out := decisionOverSocket(t, s, req)
 	s.jobs.Wait()
-	if !out.ModelUsed || out.Decision != "allow" || out.ModelRounds != 2 || out.ToolCalls != 2 || out.ScopeResolution != "task-consistent" {
+	if !out.ModelUsed || out.Decision != "allow" || out.ScopeResolution != "task-consistent" {
 		t.Fatalf("unexpected decision: %+v", out)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if calls != 4 || !bytes.Equal(initial["enabled"], initial["disabled"]) {
-		t.Fatalf("variant initial mismatch: %d", calls)
+	if calls != 2 || initialCalls != 1 {
+		t.Fatalf("expected one initial request and one tool continuation, got %d initial of %d total", initialCalls, calls)
 	}
 	path, err := s.evidence.findBundleLocked(id)
 	if err != nil {
@@ -213,7 +209,7 @@ func TestRetrievalProductionUsesZeroHistoryAndPreservesParallelContinuation(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{retrievalSnapshotName, retrievalRequestName, "round-thinking-disabled-001-tools.json", "round-thinking-disabled-002-response.json", "round-thinking-enabled-001-tools.json"} {
+	for _, name := range []string{retrievalSnapshotName, retrievalRequestName, "round-thinking-disabled-001-tools.json", "round-thinking-disabled-002-response.json"} {
 		body, err := os.ReadFile(filepath.Join(path, name))
 		if err != nil || manifest.Files[name] == nil || digestValue(body) != *manifest.Files[name] {
 			t.Fatalf("incomplete evidence %s: %v", name, err)
@@ -355,39 +351,6 @@ func TestRetrievalInvalidProviderOutputEscalatesWithoutRepair(t *testing.T) {
 	}
 }
 
-func TestRetrievalComparisonSaturationDoesNotQueueSnapshotsOrDelayAuthority(t *testing.T) {
-	s := retrievalServiceFixture(t, func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Messages []json.RawMessage `json:"messages"`
-			Thinking struct {
-				Type string `json:"type"`
-			} `json:"thinking"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		if req.Thinking.Type == "enabled" {
-			t.Error("saturated comparison was called")
-		}
-		if len(req.Messages) == 2 {
-			retrievalProviderReply(w, "tool_calls", retrievalCallsMessage("first"))
-			return
-		}
-		retrievalProviderReply(w, "stop", retrievalFinal())
-	})
-	for i := 0; i < cap(s.comparisonSemaphore); i++ {
-		s.comparisonSemaphore <- struct{}{}
-	}
-	started := time.Now()
-	r := s.decide(retrievalFixtureRequest(t))
-	if !r.ModelUsed || time.Since(started) > time.Second {
-		t.Fatalf("primary waited for observation: %+v", r)
-	}
-	path, _ := s.evidence.findBundleLocked(r.RequestID)
-	body, _ := os.ReadFile(filepath.Join(path, evidenceComparisonResponseName))
-	if !bytes.Contains(body, []byte("comparison-capacity-unavailable")) {
-		t.Fatal("comparison skip not persisted")
-	}
-}
-
 func TestRetrievalRoundLimitAndDeadline(t *testing.T) {
 	s := retrievalServiceFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -413,7 +376,20 @@ func TestRetrievalRoundLimitAndDeadline(t *testing.T) {
 	if out.errorCode != "model-round-budget-exhausted" || out.modelRounds != maximumRetrievalRounds || out.modelUsed {
 		t.Fatalf("unbounded loop: %+v", out)
 	}
-	out = s.callRetrievalModel(input.retrieval.initial, bundle, r.RequestID, comparisonModelVariant, time.Now().Add(-time.Second))
+	r.RequestID = "deadline-fixture-0002"
+	expired, _, source, err := buildRetrievalDecisionInput(r, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clearExternalInput(&expired)
+	bundle, err = s.beginEvidenceBundleWithError(r, &source, contextMetrics{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = attachRetrievalInput(bundle, &expired); err != nil {
+		t.Fatal(err)
+	}
+	out = s.callRetrievalModel(expired.retrieval.initial, bundle, r.RequestID, primaryModelVariant, time.Now().Add(-time.Second))
 	if out.modelCalled || out.errorCode != "gatekeeper-decision-budget-exhausted" {
 		t.Fatalf("ignored deadline: %+v", out)
 	}
