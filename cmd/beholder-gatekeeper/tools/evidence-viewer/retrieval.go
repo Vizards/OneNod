@@ -272,6 +272,9 @@ func inspectRetrievalRounds(bundle string, m manifest, store *retrieval.Store, i
 			fail("round-response-invalid")
 			return
 		}
+		if round == summary.ModelRounds && summary.ModelUsed && initial.Variant == primaryVariantForVersion(m.GatekeeperVersion) {
+			out.Facts.FinalModelRequestSHA256 = req.BodySHA256
+		}
 		last = resp.Body
 		var response retrievalResponseAudit
 		if json.Unmarshal(resp.Body, &response) != nil || len(response.Choices) != 1 {
