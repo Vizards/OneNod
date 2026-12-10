@@ -17,6 +17,7 @@ import (
 )
 
 type broker struct {
+	agy                   *agyEvidenceStore
 	harnessFixture        *harnessFixture
 	transportLog          *transportLog
 	promptLedger          *promptLedger
@@ -110,6 +111,9 @@ func (broker *broker) configureProductionUser(uid int) error {
 func (broker *broker) close() {
 	if broker == nil {
 		return
+	}
+	if broker.agy != nil {
+		broker.agy.root.Close()
 	}
 	broker.contexts.close()
 	if broker.authority != nil {

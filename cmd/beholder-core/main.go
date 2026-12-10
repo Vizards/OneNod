@@ -47,6 +47,8 @@ func main() {
 	var gatekeeperSocket, trustedGatekeeperPath, trustedGatekeeperSHA256 string
 	var authorityMode, authorityKeyPath string
 	var scenario, surface, marker, operation, targetKind, targetID string
+	var agyRuntimes []string
+	var agyRoot string
 	var probeRuntimes []string
 	var probeWorker string
 	var maximumConnections int
@@ -90,6 +92,8 @@ func main() {
 		return nil
 	})
 	flag.StringVar(&probeWorker, "probe-worker", "", "exact hook executable for the observation fixture")
+	flag.Func("agy-runtime", "approved agy executable as CDHash=/absolute/path (repeatable)", func(v string) error { agyRuntimes = append(agyRuntimes, v); return nil })
+	flag.StringVar(&agyRoot, "agy-session-root", "", "absolute native agy brain directory")
 	flag.Parse()
 
 	if flag.NArg() != 0 || (mode != "identity" && mode != "authority-init" && !filepath.IsAbs(socketPath)) {
@@ -139,6 +143,12 @@ func main() {
 			fatal("broker initialization failed: " + err.Error())
 		}
 		defer core.close()
+		if len(agyRuntimes) > 0 || agyRoot != "" {
+			core.agy, err = newAgyEvidenceStore(agyRoot, agyRuntimes)
+			if err != nil || !filepath.IsAbs(trustedHookPath) {
+				fatal("invalid agy evidence configuration")
+			}
+		}
 		core.transportLog = newTransportLog(os.Stderr)
 		defer core.transportLog.close()
 		if trustMode == "production" {

@@ -104,6 +104,52 @@ type transcriptCapture struct {
 	deadline   time.Time
 }
 
+// A native harness snapshot is frozen by Core while verifying the request
+// peer. Never reopen an agy transcript path supplied by a regular user.
+func openDecisionCapture(request localDecisionRequest) (*transcriptCapture, error) {
+	if request.HarnessSnapshot == nil {
+		return openTranscriptCapture(request.TranscriptPath)
+	}
+	if !request.validTranscriptSource() {
+		return nil, errors.New("invalid agy snapshot")
+	}
+	f, err := os.CreateTemp("", "beholder-agy-snapshot-")
+	if err != nil {
+		return nil, err
+	}
+	if err = os.Remove(f.Name()); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if _, err = f.Write(request.HarnessSnapshot.Data); err != nil {
+		f.Close()
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return &transcriptCapture{file: f, info: info, path: request.TranscriptPath, capturedAt: time.Now().UTC()}, nil
+}
+
+// Sources are mutually exclusive. Older Gatekeepers reject a native decision
+// because it carries no path they could reopen as a Codex session.
+func (request localDecisionRequest) validTranscriptSource() bool {
+	if request.HarnessSnapshot == nil {
+		return filepath.IsAbs(request.TranscriptPath)
+	}
+	snapshot := request.HarnessSnapshot
+	return request.TranscriptPath == "" && snapshot.Format == "agy-session-jsonl" && len(snapshot.Data) > 0 && len(snapshot.Data) <= 1024*1024
+}
+
+func (request localDecisionRequest) snapshotSource() string {
+	if request.HarnessSnapshot != nil {
+		return request.HarnessSnapshot.Format
+	}
+	return "codex-session-jsonl"
+}
+
 func openTranscriptCapture(path string) (*transcriptCapture, error) {
 	if !filepath.IsAbs(path) {
 		return nil, errors.New("invalid session path")
@@ -263,7 +309,7 @@ func buildExternalDecisionInputWithEvidenceFromCapture(
 func validateLocalDecisionEnvelope(request localDecisionRequest) (string, error) {
 	if request.SchemaVersion != gatekeeperWireSchemaVersion ||
 		(request.Mode != "shadow" && request.Mode != "shadow-submit" && request.Mode != "authoritative") ||
-		request.RequestID == "" || request.ToolName == "" || !filepath.IsAbs(request.TranscriptPath) ||
+		request.RequestID == "" || request.ToolName == "" || !request.validTranscriptSource() ||
 		!filepath.IsAbs(request.CWD) || len(request.Prompt) == 0 || len(request.ToolInput) == 0 ||
 		!json.Valid(request.ToolInput) || len(request.Evidence) == 0 || !json.Valid(request.Evidence) ||
 		request.HumanOutcome != nil || !validSHA256(request.CoreBinarySHA256) ||

@@ -152,6 +152,7 @@ type confirmedConfig struct {
 // copied into the external model request. Telemetry mode contains only the
 // already privacy-safe evidence and target and never calls the model.
 type localDecisionRequest struct {
+	HarnessSnapshot   *nativeTranscript `json:"native_transcript,omitempty"`
 	decisionDeadline  time.Time
 	SchemaVersion     int             `json:"schema_version"`
 	RequestID         string          `json:"request_id"`
@@ -533,3 +534,8 @@ type comparisonDecisionRecord struct {
 }
 
 func stringPointer(value string) *string { return &value }
+
+type nativeTranscript struct {
+	Format string `json:"format"`
+	Data   []byte `json:"data"`
+}

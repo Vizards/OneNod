@@ -126,6 +126,16 @@ deployment confirmation. Its dogfooding limitations are explicit:
   This is a deliberate dogfooding concession, not proof of a call-to-spawn
   mapping. Existing process bindings cannot switch tasks; runtime/transcript
   identity conflicts and request replay still prevent authority.
+- The opt-in agy adapter treats the full user message received by the native
+  harness as intent evidence. A host that edits that message can influence
+  the decision. Core verifies the same runtime signature, process lifetime,
+  explicit turn and shell tool for standalone and embedded agy. It freezes
+  the observed native transcript prefix (up to 1 MiB), correlates a direct
+  requester under that runtime, and rechecks the binding before signing.
+  A shared runtime serving multiple session IDs is ineligible. Native hooks
+  and same-user files still have the call-to-spawn limitations above. The
+  model can return an incorrect decision or an invalid response. Interactive
+  approval handles missing evidence and invalid responses.
 - Working directory, command keywords and history length do not independently
   decide user authorization. The model receives source-labelled context and
   declared coverage gaps, including different task and execution directories.

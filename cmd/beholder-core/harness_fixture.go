@@ -18,10 +18,11 @@ import (
 )
 
 type harnessEvent struct {
-	Harness   string `json:"harness"`
-	Phase     string `json:"phase"`
-	SessionID string `json:"session_id"`
-	ToolID    string `json:"tool_id,omitempty"`
+	Context   *nativeApprovalContext `json:"context,omitempty"`
+	Harness   string                 `json:"harness"`
+	Phase     string                 `json:"phase"`
+	SessionID string                 `json:"session_id"`
+	ToolID    string                 `json:"tool_id,omitempty"`
 }
 
 type harnessMatch struct {
@@ -104,7 +105,7 @@ func (f *harnessFixture) handle(conn *net.UnixConn, peer processChain) (string, 
 	decoder := json.NewDecoder(io.LimitReader(conn, 4096))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&request) != nil || request.Version != protocolSchemaVersion ||
-		(request.Kind != "harness-probe" && request.Kind != "harness-hook") ||
+		(request.Event != nil && request.Event.Context != nil) || (request.Kind != "harness-probe" && request.Kind != "harness-hook") ||
 		((request.Event != nil) != (request.Kind == "harness-hook")) {
 		return "", errors.New("invalid fixture request")
 	}
