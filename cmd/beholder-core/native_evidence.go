@@ -24,7 +24,7 @@ type nativeEvidenceStore struct {
 }
 
 type nativeSession struct {
-	prompts        []claudePromptReceipt
+	prompts        []nativePromptReceipt
 	promptBytes    int
 	transcriptPath string
 	activeTurn     bool
@@ -53,7 +53,7 @@ type nativeTool struct {
 }
 
 func newNativeEvidenceStore(harness, root string, registrations []string) (*nativeEvidenceStore, error) {
-	if (harness != "agy" && harness != "claude") || !filepath.IsAbs(root) || len(registrations) == 0 {
+	if (harness != "agy" && harness != "claude") || !filepath.IsAbs(root) {
 		return nil, errors.New("missing native session root or runtime")
 	}
 	runtimes := map[string]string{}
@@ -80,7 +80,7 @@ func newNativeEvidenceStore(harness, root string, registrations []string) (*nati
 }
 func (s *nativeEvidenceStore) runtimeIndex(peer processChain) int {
 	for i, node := range peer.Nodes {
-		if s.runtimes[node.Path] != "" {
+		if s.sessions[rawProcessRef(node)] != nil || s.runtimes[node.Path] != "" {
 			return i
 		}
 	}
@@ -186,17 +186,23 @@ func (s *nativeEvidenceStore) readTurn(session *nativeSession, e nativeApprovalC
 func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, peer processChain) wireResponse {
 	r := wireResponse{SchemaVersion: protocolSchemaVersion}
 	c := event.Context
-	if c == nil || event.Harness != store.harness || !nativeSessionID.MatchString(event.SessionID) || len(peer.Nodes) < 2 || store.runtimeIndex(peer) != 1 {
+	if c == nil || event.Harness != store.harness || !safeJoinKey(event.SessionID) || len(peer.Nodes) < 2 || !filepath.IsAbs(c.CWD) {
 		return responseWithError(r, store.harness+"-hook-peer-unverified")
 	}
 	worker, run := peer.Nodes[0], peer.Nodes[1]
 	if worker.Path != b.trustedHookPath || worker.UID != b.allowedUID || run.UID != b.allowedUID || run.RealUID != b.allowedUID ||
-		(b.trustMode == "production" && !b.trustedHook.matches(worker.Path)) || !verifiedNativeRuntime(store.harness, run, store.runtimes[run.Path]) {
+		(b.trustMode == "production" && !b.trustedHook.matches(worker.Path)) || !b.processAlive(run) {
 		return responseWithError(r, store.harness+"-hook-peer-unverified")
 	}
 	key := rawProcessRef(run)
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	for _, other := range b.nativeStores {
+		if other != store && other.sessions[key] != nil {
+			other.sessions[key].conflict = true
+			return responseWithError(r, "shared-runtime")
+		}
+	}
 	s := store.sessions[key]
 	if s == nil {
 		for k, old := range store.sessions {
@@ -218,10 +224,10 @@ func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, p
 	}
 	switch event.Phase {
 	case "session-start", "prompt":
-		if store.harness == "claude" {
-			if !s.observeClaudePrompt(event) {
+		if store.harness != "agy" {
+			if !s.observeReceiptPrompt(store.harness, event) {
 				s.conflict = true
-				return responseWithError(r, "claude-submission-unverified")
+				return responseWithError(r, store.harness+"-submission-unverified")
 			}
 			break
 		}
@@ -266,10 +272,14 @@ func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, p
 			return responseWithError(r, store.harness+"-tool-overlap")
 		}
 		s.active[event.ToolID] = nil
-		if store.harness == "claude" {
-			if code := s.bindClaudeTool(c); code != "" {
+		if store.harness != "agy" {
+			if code := s.bindReceiptTool(store.harness, c); code != "" {
 				return responseWithError(r, code)
 			}
+		}
+		if store.harness == "dsh" {
+			s.active[event.ToolID] = &nativeTool{event: *c, opened: b.now(), step: len(s.prompts) - 1}
+			break
 		}
 		raw, info, step, err := store.readTurn(s, *c, b.allowedUID)
 		defer clear(raw)
@@ -288,16 +298,15 @@ func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, p
 
 func (b *broker) admitNative(store *nativeEvidenceStore, peer processChain, nonce string, target operationTarget) wireResponse {
 	r := wireResponse{SchemaVersion: protocolSchemaVersion, Disposition: "escalate"}
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	idx := store.runtimeIndex(peer)
 	if idx < 1 {
 		return responseWithError(r, store.harness+"-runtime-unverified")
 	}
 	runtime, execution := peer.Nodes[idx], peer.Nodes[idx-1]
-	if !verifiedNativeRuntime(store.harness, runtime, store.runtimes[runtime.Path]) {
-		return responseWithError(r, store.harness+"-runtime-unverified")
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	hash := store.runtimes[runtime.Path]
+	verified := hash != "" && verifiedNativeRuntime(store.harness, runtime, hash)
 	key := rawProcessRef(runtime)
 	s := store.sessions[key]
 	if s == nil || s.conflict || len(s.active) != 1 {
@@ -311,16 +320,31 @@ func (b *broker) admitNative(store *nativeEvidenceStore, peer processChain, nonc
 	if tool == nil || execution.ParentPID != runtime.PID || born.Before(tool.opened.Truncate(time.Microsecond)) || b.now().Sub(tool.opened) > 5*time.Minute {
 		return responseWithError(r, store.harness+"-execution-unverified")
 	}
-	raw, info, step, err := store.readTurn(s, tool.event, b.allowedUID)
-	if err != nil || step != tool.step || !os.SameFile(info, tool.file) || len(raw) < tool.size || sha256.Sum256(raw[:tool.size]) != tool.digest {
-		clear(raw)
-		return responseWithError(r, store.harness+"-turn-unverified")
+	var snapshot nativeTranscript
+	var err error
+	if store.harness != "dsh" {
+		raw, info, step, readErr := store.readTurn(s, tool.event, b.allowedUID)
+		if readErr != nil || step != tool.step || !os.SameFile(info, tool.file) || len(raw) < tool.size || sha256.Sum256(raw[:tool.size]) != tool.digest {
+			clear(raw)
+			return responseWithError(r, store.harness+"-turn-unverified")
+		}
+		if store.harness == "agy" {
+			snapshot = nativeTranscript{Format: "agy-session-jsonl", Data: raw[:tool.size]}
+		} else {
+			clear(raw)
+		}
 	}
-	raw = raw[:tool.size]
+	if store.harness != "agy" {
+		snapshot, err = receiptSnapshot(store.harness, s, id, tool.event)
+		if err != nil {
+			return responseWithError(r, store.harness+"-snapshot-unavailable")
+		}
+	}
 	generation := s.generation
 	ref := b.keyedRef("nonce", []byte(nonce))
 	b.expireLocked(b.now())
 	if s.seen[ref] || len(s.seen) >= 4096 {
+		clear(snapshot.Data)
 		return responseWithError(r, "request-replay-or-capacity")
 	}
 	s.seen[ref] = true
@@ -329,35 +353,32 @@ func (b *broker) admitNative(store *nativeEvidenceStore, peer processChain, nonc
 	r.Envelope = &envelope
 	r.Envelope.Collection.Status = "ready"
 	r.Envelope.Collection.ErrorCode = nil
-	r.Envelope.Host = hostEvidence{HookEventName: "PreToolUse", ToolName: tool.event.ToolName, CodeIdentityVerified: b.trustMode == "production", CWDRelation: cwdRelation(tool.event.CWD, peer.Nodes[0].CWD)}
+	r.Envelope.Host = hostEvidence{HookEventName: "PreToolUse", ToolName: tool.event.ToolName, CodeIdentityVerified: verified, CWDRelation: cwdRelation(tool.event.CWD, peer.Nodes[0].CWD)}
 	r.Envelope.Attribution = attributionEvidence{
 		Result: "unique", BindingMethod: "native-harness-process",
 		SessionCandidateCount: 1, SessionMetadataMatched: true, RuntimeBindingCount: 1,
 		ExecutionRootMatched: true, ExecutionRootRequestIndex: idx - 1, RequestNonceFresh: true, ToolRefMatched: true,
-		ThreadRef: b.keyedRef("thread", []byte(s.id)), TurnRef: b.keyedRef("turn", []byte(fmt.Sprintf("%s/%d", s.id, step))), ToolUseRef: b.keyedRef("tool-use", []byte(id)),
-		EvidenceKinds: []string{store.harness + "-explicit-user-input", "managed-hook", "pid-start", "request-nonce"},
+		ThreadRef: b.keyedRef("thread", []byte(s.id)), TurnRef: b.keyedRef("turn", []byte(fmt.Sprintf("%s/%d", s.id, tool.step))), ToolUseRef: b.keyedRef("tool-use", []byte(id)),
+		EvidenceKinds: []string{store.harness + "-reported-user-input", "managed-hook", "pid-start", "request-nonce"},
 	}
 	r.Envelope.Features = buildFeatureManifest(*r.Envelope)
 	r.Accepted = true
 	r.decisionContext = &transientDecisionContext{Prompt: []byte(tool.event.Prompt), ToolInput: append(json.RawMessage(nil), tool.event.ToolInput...)}
 	r.decisionCWD = tool.event.CWD
-	snapshot := nativeTranscript{Format: "agy-session-jsonl", Data: raw}
-	if store.harness == "claude" {
-		snapshot, err = claudeReceiptSnapshot(s, id, tool.event)
-		clear(raw)
-		if err != nil {
-			r.clearTransient()
-			return responseWithError(wireResponse{SchemaVersion: protocolSchemaVersion, Disposition: "escalate"}, "claude-snapshot-unavailable")
-		}
-	}
-	r.approvalSource = &approvalSource{snapshot: snapshot, stillBound: func() bool {
+	r.approvalSource = &approvalSource{snapshot: snapshot, reviewOnly: !verified, stillBound: func() bool {
 		if store.sessions[key] != s || s.conflict || s.generation != generation || s.active[id] != tool ||
 			!b.processAlive(peer.Nodes[0]) || !b.processAlive(execution) || !b.processAlive(runtime) || b.now().Sub(tool.opened) > 5*time.Minute {
 			return false
 		}
+		if verified && !verifiedNativeRuntime(store.harness, runtime, hash) {
+			return false
+		}
+		if store.harness == "dsh" {
+			return true
+		}
 		data, f, n, err := store.readTurn(s, tool.event, b.allowedUID)
 		defer clear(data)
-		return err == nil && n == step && os.SameFile(info, f) && len(data) >= tool.size && sha256.Sum256(data[:tool.size]) == tool.digest
+		return err == nil && n == tool.step && os.SameFile(tool.file, f) && len(data) >= tool.size && sha256.Sum256(data[:tool.size]) == tool.digest
 	}}
 	return r
 }
@@ -367,6 +388,9 @@ func (anchor *nativeAnchor) matchesPrefix(data []byte) bool {
 }
 
 func (s *nativeEvidenceStore) shellTool() string {
+	if s.harness == "dsh" {
+		return "bash"
+	}
 	if s.harness == "claude" {
 		return "Bash"
 	}
@@ -374,10 +398,12 @@ func (s *nativeEvidenceStore) shellTool() string {
 }
 
 func (b *broker) nativeForPeer(peer processChain) *nativeEvidenceStore {
-	// The nearest registered runtime wins, including when harnesses are nested.
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// Select the nearest observed runtime by kernel identity, including nested harnesses.
 	for _, node := range peer.Nodes {
 		for _, s := range b.nativeStores {
-			if _, ok := s.runtimes[node.Path]; ok {
+			if s.sessions[rawProcessRef(node)] != nil || s.runtimes[node.Path] != "" {
 				return s
 			}
 		}

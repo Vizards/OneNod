@@ -436,6 +436,7 @@ func (broker *broker) runGatekeeperWithEvidence(
 		return "escalate", "", nil
 	}
 	source := response.approvalSource
+	productionEligible := source == nil || !source.reviewOnly
 	decision, err := broker.gatekeeper.decide(gatekeeperLocalRequest{
 		SchemaVersion: gatekeeperWireSchemaVersion, RequestID: requestID, Mode: "authoritative",
 		RequesterDeviceID: requesterDeviceID,
@@ -451,7 +452,7 @@ func (broker *broker) runGatekeeperWithEvidence(
 	if err != nil {
 		response.Envelope.Gatekeeper = gatekeeperEvidence{
 			Disposition: "escalate", ErrorCode: stringPointer("gatekeeper-unavailable"),
-			Executed: false, ProductionAuthoritative: true, ModelUsed: false,
+			Executed: false, ProductionAuthoritative: productionEligible, ModelUsed: false,
 		}
 		return "escalate", "", nil
 	}
@@ -459,7 +460,7 @@ func (broker *broker) runGatekeeperWithEvidence(
 	response.ModelCalled = &called
 	response.Envelope.Gatekeeper = gatekeeperEvidence{
 		Disposition: decision.Decision, ErrorCode: decision.ErrorCode,
-		Executed: decision.ModelCalled, ProductionAuthoritative: true, ModelUsed: decision.ModelUsed,
+		Executed: decision.ModelCalled, ProductionAuthoritative: productionEligible, ModelUsed: decision.ModelUsed,
 	}
 	if decision.Decision != "allow" {
 		return "escalate", decision.EvidenceID, nil
@@ -478,6 +479,12 @@ func (broker *broker) runGatekeeperWithEvidence(
 	if !valid {
 		response.Envelope.Gatekeeper.Disposition = "escalate"
 		response.Envelope.Gatekeeper.ErrorCode = stringPointer("execution-context-ended")
+		return "escalate", decision.EvidenceID, nil
+	}
+	// The public fixture service cannot load an authority. Only isolated test
+	// authorities exercise the allow path for self-reported runtimes.
+	if !productionEligible && broker.trustMode != "fixture" {
+		response.Envelope.Gatekeeper.ErrorCode = stringPointer("reported-intent-needs-confirmation")
 		return "escalate", decision.EvidenceID, nil
 	}
 	authorization, err := broker.authority.authorize(

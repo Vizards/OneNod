@@ -303,7 +303,9 @@ func observeBeholderDirectRequest(
 	if deps.beholder == nil {
 		return beholderObservation{}
 	}
-	if !safeBeholderToken(threadID, 8, 128) {
+	if os.Getenv("ONENOD_HARNESS_OBSERVATION") == "1" {
+		threadID = ""
+	} else if !safeBeholderToken(threadID, 8, 128) {
 		if !beholdercontext.HasNativeHarnessAncestor() {
 			return beholderObservation{}
 		}

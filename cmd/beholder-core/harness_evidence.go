@@ -16,6 +16,7 @@ type nativeApprovalContext struct {
 }
 
 type approvalSource struct {
+	reviewOnly bool
 	snapshot   nativeTranscript
 	stillBound func() bool // called under broker.mu immediately before signing
 }

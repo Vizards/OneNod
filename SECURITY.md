@@ -128,8 +128,9 @@ deployment confirmation. Its dogfooding limitations are explicit:
   identity conflicts and request replay still prevent authority.
 - The opt-in agy adapter treats the full user message received by the native
   harness as intent evidence. A host that edits that message can influence
-  the decision. Core verifies the same runtime signature, process lifetime,
-  explicit turn and shell tool for standalone and embedded agy. It freezes
+  the decision. Core checks the process lifetime, explicit turn and shell
+  tool for standalone and embedded agy. A vendor signature and configured
+  build pin supply additional evidence for production signing. It freezes
   the observed native transcript prefix (up to 1 MiB), correlates a direct
   requester under that runtime, and rechecks the binding before signing.
   A shared runtime serving multiple session IDs is ineligible. Native hooks
@@ -146,6 +147,14 @@ deployment confirmation. Its dogfooding limitations are explicit:
   an unsupported user content block, compacted history or ambiguous execution
   sends the request to interactive approval. The same-user file and
   call-to-spawn limitations also apply here.
+- The native DSH adapter observes fresh-session text tagged as user input by
+  DSH, plus its pending shell invocation. OneNod cannot identify the person
+  or program that submitted the message to the host. Core binds observations
+  to the managed worker's immediate parent and the independently observed
+  request process. Gatekeeper can evaluate an unregistered or unsigned
+  runtime. A model allow based solely on these self-reported observations
+  requires human confirmation for production credential release. The public
+  fixture service cannot configure a signing authority.
 - Working directory, command keywords and history length do not independently
   decide user authorization. The model receives source-labelled context and
   declared coverage gaps, including different task and execution directories.
