@@ -74,11 +74,13 @@ func run(args []string, stdin io.Reader, stdout io.Writer) {
 		fmt.Fprintln(stdout, `{"component":"beholder-context-worker","schema_version":1,"relay_schema_version":1}`)
 		return
 	}
-	var coreSocket, resultPath string
+	var coreSocket, probeSocket, harness, resultPath string
 	flags := flag.NewFlagSet("beholder-e1-pretool-hook", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&resultPath, "result-path", "", "absolute privacy-safe hook result path")
 	flags.StringVar(&coreSocket, "core-socket", "", "optional absolute Beholder Core socket")
+	flags.StringVar(&harness, "harness", "codex", "native hook format")
+	flags.StringVar(&probeSocket, "probe-socket", "", "optional observation-only fixture socket")
 	parseErr := flags.Parse(args)
 	record := hookRecord{
 		SchemaVersion:    2,
@@ -88,22 +90,60 @@ func run(args []string, stdin io.Reader, stdout io.Writer) {
 		PathsStored:      false,
 	}
 	if parseErr != nil || flags.NArg() != 0 || (resultPath != "" && !filepath.IsAbs(resultPath)) ||
-		(coreSocket != "" && !filepath.IsAbs(coreSocket)) {
+		(coreSocket != "" && !filepath.IsAbs(coreSocket)) ||
+		(probeSocket != "" && (!filepath.IsAbs(probeSocket) || coreSocket != "")) {
 		writeHookResult(resultPath, fail(record, "invalid-hook-input"))
 		fmt.Fprintln(stdout, "{}")
 		return
 	}
 
-	decoder := json.NewDecoder(io.LimitReader(stdin, maximumHookInputSize+1))
-	var input hookInput
-	if decoder.Decode(&input) != nil || !validHookEventInput(input) ||
-		!safeJoinKey(input.SessionID) || (input.HookEventName != "SessionEnd" && !safeJoinKey(input.TurnID)) ||
-		!filepath.IsAbs(input.TranscriptPath) || !filepath.IsAbs(input.CWD) ||
-		(input.Model != "" && !safeLabel(input.Model)) || (input.PermissionMode != "" && !safePermissionMode(input.PermissionMode)) {
+	adapter, ok := harnessAdapters[harness]
+	if !ok {
+		writeHookResult(resultPath, fail(record, "unsupported-harness"))
+		fmt.Fprintln(stdout, "{}")
+		return
+	}
+	var raw json.RawMessage
+	err := json.NewDecoder(io.LimitReader(stdin, maximumHookInputSize+1)).Decode(&raw)
+	defer clear(raw)
+	if err != nil || len(raw) > maximumHookInputSize {
 		writeHookResult(resultPath, fail(record, "invalid-hook-input"))
 		fmt.Fprintln(stdout, "{}")
 		return
 	}
+	event, err := adapter(raw)
+	if err != nil {
+		writeHookResult(resultPath, fail(record, "invalid-hook-input"))
+		fmt.Fprintln(stdout, "{}")
+		return
+	}
+	if probeSocket != "" {
+		record.SessionRef = hashRef("session", event.SessionID)
+		record.HookEventName = event.Phase
+		record.ContextRelayed = relayProbe(probeSocket, event)
+		if !record.ContextRelayed {
+			record = fail(record, "probe-relay-failed")
+		}
+		writeHookResult(resultPath, record)
+		if event.Harness == "agy" && event.Phase == "tool-start" {
+			// Continue to the host's own tool permission policy.
+			fmt.Fprintln(stdout, `{"decision":"allow"}`)
+		} else {
+			fmt.Fprintln(stdout, "{}")
+		}
+		return
+	}
+	// The authority-bearing protocol requires evidence from a protected prompt.
+	// A native tool notification alone cannot enter that protocol.
+	if event.protectedContext == nil {
+		writeHookResult(resultPath, fail(record, "unsupported-approval-evidence"))
+		fmt.Fprintln(stdout, "{}")
+		return
+	}
+	runManagedCodexHook(*event.protectedContext, coreSocket, resultPath, record, stdout)
+}
+
+func runManagedCodexHook(input hookInput, coreSocket, resultPath string, record hookRecord, stdout io.Writer) {
 	record.HookEventName = input.HookEventName
 	record.Model = input.Model
 	record.PermissionMode = input.PermissionMode

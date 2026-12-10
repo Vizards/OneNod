@@ -17,6 +17,7 @@ import (
 )
 
 type broker struct {
+	harnessFixture        *harnessFixture
 	transportLog          *transportLog
 	promptLedger          *promptLedger
 	mu                    sync.Mutex

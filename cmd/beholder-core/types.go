@@ -111,6 +111,7 @@ type beholderAuthorization struct {
 }
 
 type wireResponse struct {
+	HarnessMatch           *harnessMatch             `json:"harness_match,omitempty"`
 	BindingAttempt         *executionBindingAttempt  `json:"binding_attempt,omitempty"`
 	ModelCalled            *bool                     `json:"model_called,omitempty"`
 	DecisionErrorCode      *string                   `json:"decision_error_code,omitempty"`
