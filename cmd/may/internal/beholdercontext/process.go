@@ -34,9 +34,9 @@ type processEvidence struct {
 	ExecutablePathsStored bool     `json:"executable_paths_stored"`
 }
 
-// HasAgyAncestor selects the local Core transport. Core independently checks
+// HasNativeHarnessAncestor selects the local Core transport. Core independently checks
 // the peer's ancestry, executable signature, session and native hook receipts.
-func HasAgyAncestor() bool {
+func HasNativeHarnessAncestor() bool {
 	pid := os.Getppid()
 	for depth := 0; pid > 1 && depth < maximumHookAncestryDepth; depth++ {
 		node, err := inspectHookProcess(pid)
@@ -44,7 +44,10 @@ func HasAgyAncestor() bool {
 			return false
 		}
 		switch filepath.Base(node.Path) {
-		case "agy", "antigravity":
+		case "agy", "antigravity", "claude":
+			return true
+		}
+		if filepath.Base(filepath.Dir(node.Path)) == "versions" && filepath.Base(filepath.Dir(filepath.Dir(node.Path))) == "claude" {
 			return true
 		}
 		pid = node.ParentPID

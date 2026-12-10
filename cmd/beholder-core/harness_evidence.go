@@ -5,6 +5,8 @@ import "encoding/json"
 // Approval inputs are observations from the harness. The credential operation
 // comes separately from the requester at the normal direct-operation entry.
 type nativeApprovalContext struct {
+	TurnID         string          `json:"turn_id,omitempty"`
+	StartSource    string          `json:"start_source,omitempty"`
 	EventName      string          `json:"event_name"`
 	TranscriptPath string          `json:"transcript_path"`
 	CWD            string          `json:"cwd"`

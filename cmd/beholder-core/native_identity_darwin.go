@@ -6,14 +6,14 @@ package main
 #cgo LDFLAGS: -framework Security -framework CoreFoundation
 #include <Security/Security.h>
 #include <stdlib.h>
-static int agy_matches(int pid, const char *hash) {
+static int native_matches(int pid, const char *hash, int claude) {
     CFNumberRef number = CFNumberCreate(NULL, kCFNumberIntType, &pid);
     if (number == NULL) return 0;
     const void *key = kSecGuestAttributePid, *value = number;
     CFDictionaryRef attributes = CFDictionaryCreate(NULL, &key, &value, 1,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     CFStringRef text = CFStringCreateWithFormat(NULL, NULL,
-        CFSTR("anchor apple generic and identifier cli and certificate leaf[subject.OU] = EQHXZ8M8AV and cdhash H\"%s\""), hash);
+        claude ? CFSTR("anchor apple generic and identifier \"com.anthropic.claude-code\" and certificate leaf[subject.OU] = Q6L2SF6YDW and cdhash H\"%s\"") : CFSTR("anchor apple generic and identifier cli and certificate leaf[subject.OU] = EQHXZ8M8AV and cdhash H\"%s\""), hash);
     SecRequirementRef requirement = NULL;
     SecCodeRef code = NULL;
     int ok = attributes && text &&
@@ -31,8 +31,16 @@ static int agy_matches(int pid, const char *hash) {
 import "C"
 import "unsafe"
 
-func verifiedAgyRuntime(runtime processIdentity, hash string) bool {
+func verifiedNativeRuntime(harness string, runtime processIdentity, hash string) bool {
 	c := C.CString(hash)
 	defer C.free(unsafe.Pointer(c))
-	return C.agy_matches(C.int(runtime.PID), c) != 0 && kernelProcessAlive(runtime)
+	var claude C.int
+	switch harness {
+	case "claude":
+		claude = 1
+	case "agy":
+	default:
+		return false
+	}
+	return C.native_matches(C.int(runtime.PID), c, claude) != 0 && kernelProcessAlive(runtime)
 }

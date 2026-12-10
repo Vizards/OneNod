@@ -71,8 +71,8 @@ func serveHarnessFixture(socket, worker string, registrations []string) error {
 	runtimes := make(map[string]string)
 	for _, registration := range registrations {
 		harness, path, ok := strings.Cut(registration, "=")
-		if !ok || (harness != "codex" && harness != "agy") {
-			return errors.New("expected codex=path or agy=path")
+		if !ok || (harness != "codex" && harness != "agy" && harness != "claude") {
+			return errors.New("expected codex=path, agy=path or claude=path")
 		}
 		resolved, err := fixtureExecutable(path)
 		if err != nil {

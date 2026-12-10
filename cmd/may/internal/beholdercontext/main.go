@@ -134,7 +134,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer) {
 		}
 		return
 	}
-	if event.Harness == "agy" {
+	if event.Harness != "codex" {
 		record.HookEventName = event.Context.EventName
 		record.SessionRef = hashRef("session", event.SessionID)
 		record.ContextRelayed = coreSocket != "" && relayEvent(coreSocket, "harness-evidence", event)
@@ -142,7 +142,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer) {
 			record = fail(record, "core-context-relay-failed")
 		}
 		writeHookResult(resultPath, record)
-		if event.Phase == "tool-start" {
+		if event.Harness == "agy" && event.Phase == "tool-start" {
 			fmt.Fprintln(stdout, `{"decision":"allow"}`)
 		} else {
 			fmt.Fprintln(stdout, "{}")

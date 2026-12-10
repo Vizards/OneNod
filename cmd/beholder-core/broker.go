@@ -17,7 +17,7 @@ import (
 )
 
 type broker struct {
-	agy                   *agyEvidenceStore
+	nativeStores          []*nativeEvidenceStore
 	harnessFixture        *harnessFixture
 	transportLog          *transportLog
 	promptLedger          *promptLedger
@@ -112,8 +112,8 @@ func (broker *broker) close() {
 	if broker == nil {
 		return
 	}
-	if broker.agy != nil {
-		broker.agy.root.Close()
+	for _, s := range broker.nativeStores {
+		s.root.Close()
 	}
 	broker.contexts.close()
 	if broker.authority != nil {

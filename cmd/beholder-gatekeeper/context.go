@@ -111,9 +111,9 @@ func openDecisionCapture(request localDecisionRequest) (*transcriptCapture, erro
 		return openTranscriptCapture(request.TranscriptPath)
 	}
 	if !request.validTranscriptSource() {
-		return nil, errors.New("invalid agy snapshot")
+		return nil, errors.New("invalid native snapshot")
 	}
-	f, err := os.CreateTemp("", "beholder-agy-snapshot-")
+	f, err := os.CreateTemp("", "beholder-native-snapshot-")
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +140,7 @@ func (request localDecisionRequest) validTranscriptSource() bool {
 		return filepath.IsAbs(request.TranscriptPath)
 	}
 	snapshot := request.HarnessSnapshot
-	return request.TranscriptPath == "" && snapshot.Format == "agy-session-jsonl" && len(snapshot.Data) > 0 && len(snapshot.Data) <= 1024*1024
+	return request.TranscriptPath == "" && (snapshot.Format == "agy-session-jsonl" || snapshot.Format == "native-hook-receipts-v1") && len(snapshot.Data) > 0 && len(snapshot.Data) <= 1024*1024
 }
 
 func (request localDecisionRequest) snapshotSource() string {

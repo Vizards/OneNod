@@ -21,6 +21,7 @@ type harnessEvent struct {
 // A harness describes the message and tool it observed. Core verifies the
 // event source and owns all decisions about the actual requester operation.
 type approvalContext struct {
+	StartSource    string          `json:"start_source,omitempty"`
 	EventName      string          `json:"event_name"`
 	TranscriptPath string          `json:"transcript_path"`
 	CWD            string          `json:"cwd"`
@@ -35,7 +36,7 @@ type approvalContext struct {
 
 type harnessAdapter func([]byte) (harnessEvent, error)
 
-var harnessAdapters = map[string]harnessAdapter{"codex": decodeCodexHook, "agy": decodeAgyHook}
+var harnessAdapters = map[string]harnessAdapter{"codex": decodeCodexHook, "agy": decodeAgyHook, "claude": decodeClaudeHook}
 
 func decodeCodexHook(raw []byte) (harnessEvent, error) {
 	var input hookInput
@@ -85,6 +86,32 @@ func decodeAgyHook(raw []byte) (harnessEvent, error) {
 			Prompt: input.Prompt, ToolName: input.Tool.Name, ToolInput: input.Tool.Args,
 		},
 	}, nil
+}
+
+// Claude's native user submission and Bash invocation are separate receipts.
+func decodeClaudeHook(raw []byte) (harnessEvent, error) {
+	var v struct {
+		Session    string          `json:"session_id"`
+		Transcript string          `json:"transcript_path"`
+		CWD        string          `json:"cwd"`
+		Event      string          `json:"hook_event_name"`
+		Source     string          `json:"source"`
+		PromptID   string          `json:"prompt_id"`
+		Prompt     string          `json:"prompt"`
+		ToolName   string          `json:"tool_name"`
+		ToolID     string          `json:"tool_use_id"`
+		Input      json.RawMessage `json:"tool_input"`
+	}
+	if json.Unmarshal(raw, &v) != nil || !safeJoinKey(v.Session) || !filepath.IsAbs(v.Transcript) || !filepath.IsAbs(v.CWD) {
+		return harnessEvent{}, errors.New("invalid Claude hook")
+	}
+	phase := map[string]string{"SessionStart": "session-start", "UserPromptSubmit": "prompt", "PreToolUse": "tool-start", "PostToolUse": "tool-end", "PostToolUseFailure": "tool-end", "Stop": "turn-end", "StopFailure": "turn-end", "SessionEnd": "session-end", "PreCompact": "session-end"}[v.Event]
+	if phase == "" || (phase == "prompt" && (!safeJoinKey(v.PromptID) || v.Prompt == "")) || ((phase == "tool-start" || phase == "tool-end") && (v.ToolName != "Bash" || !safeLabel(v.ToolID))) {
+		return harnessEvent{}, errors.New("unsupported Claude hook")
+	}
+	return harnessEvent{Harness: "claude", Phase: phase, SessionID: v.Session, ToolID: v.ToolID, Context: &approvalContext{
+		EventName: v.Event, StartSource: v.Source, TurnID: v.PromptID, TranscriptPath: v.Transcript, CWD: v.CWD, Prompt: v.Prompt, ToolName: v.ToolName, ToolInput: v.Input,
+	}}, nil
 }
 
 func relayEvent(socket, kind string, event harnessEvent) bool {
