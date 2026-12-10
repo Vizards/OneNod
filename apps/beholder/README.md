@@ -3,13 +3,14 @@
 This package contains the private model-review Worker. The Gateway authenticates
 requesters before forwarding model rounds through a service binding. The Mac
 retains the immutable context snapshot and returns only read-only pages requested
-by the Worker. The primary review may request a Core authorization; the
-thinking-enabled comparison is observational only.
+by the Worker. Each new review uses one thinking-disabled decision. Its result may request a
+Core authorization.
 
 The Worker encrypts review events in Durable Object storage with
 `BEHOLDER_TRACE_KEY` and schedules deletion after seven days. A human session can
-view events correlated with its request. The trace contains the provider's
-actual output, including reasoning only when the provider returns it. Context
+view the primary decision by request. The PWA pairs each tool’s name and
+arguments with its returned result by call ID and shows the final reason.
+Historical comparison traces remain readable through the authenticated trace API. Context
 and output limits, an interrupted request, or an unavailable provider can leave
 an incomplete trace and retain human approval.
 

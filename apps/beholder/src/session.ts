@@ -74,16 +74,16 @@ export class BeholderDecision extends DurableObject<BeholderEnv> {
       if (action === "trace" && request.method === "GET") {
         return await this.trace(evidenceId, variant);
       }
-      if (request.method !== "POST") return failure("not_found", 404);
+      if (request.method !== "POST" || variant !== "primary") return failure("not_found", 404);
       if (this.processing) return failure("decision_busy", 409);
       this.processing = true;
       try {
         const body = record(await request.json());
         if (!body) return failure("decision_input_invalid", 400);
         return action === "start"
-          ? await this.start(evidenceId, variant, body)
+          ? await this.start(evidenceId, body)
           : action === "step"
-            ? await this.step(evidenceId, variant, body)
+            ? await this.step(evidenceId, body)
             : failure("not_found", 404);
       } finally {
         this.processing = false;
@@ -98,15 +98,14 @@ export class BeholderDecision extends DurableObject<BeholderEnv> {
     await this.ctx.storage.deleteAll();
   }
 
-  private async start(evidenceId: string, variant: Variant, body: RecordValue): Promise<Response> {
+  private async start(evidenceId: string, body: RecordValue): Promise<Response> {
     if (await this.ctx.storage.get("state")) return failure("decision_exists", 409);
     const requester = body.requester_device_id;
     const input = body.input;
     const budget = body.budget_ms;
-    const maximumBudget = variant === "primary" ? 30_000 : 180_000;
     if (typeof requester !== "string" || !/^[a-zA-Z0-9._:-]{8,128}$/u.test(requester) ||
         typeof input !== "string" || encoder.encode(input).byteLength > 256 * 1024 ||
-        typeof budget !== "number" || !Number.isInteger(budget) || budget <= 0 || budget > maximumBudget) {
+        typeof budget !== "number" || !Number.isInteger(budget) || budget <= 0 || budget > 30_000) {
       return failure("decision_input_invalid", 400);
     }
     // Validate the trace key before making a model call.
@@ -114,7 +113,7 @@ export class BeholderDecision extends DurableObject<BeholderEnv> {
     const capability = base64url(crypto.getRandomValues(new Uint8Array(32)));
     const now = Date.now();
     const state: DecisionState = {
-      schema: 1, evidenceId, requesterDeviceId: requester, variant,
+      schema: 1, evidenceId, requesterDeviceId: requester, variant: "primary",
       requestedModel: this.env.BEHOLDER_MODEL,
       endpointHash: await digest(this.env.BEHOLDER_PROVIDER_URL),
       capabilityHash: await digest(capability), phase: "processing",
@@ -128,9 +127,9 @@ export class BeholderDecision extends DurableObject<BeholderEnv> {
     return json({ ...result, capability });
   }
 
-  private async step(evidenceId: string, variant: Variant, body: RecordValue): Promise<Response> {
+  private async step(evidenceId: string, body: RecordValue): Promise<Response> {
     const state = await this.ctx.storage.get<DecisionState>("state");
-    if (!state || state.evidenceId !== evidenceId || state.variant !== variant ||
+    if (!state || state.evidenceId !== evidenceId || state.variant !== "primary" ||
         state.requesterDeviceId !== body.requester_device_id || typeof body.capability !== "string" ||
         !(await sameDigest(body.capability, state.capabilityHash))) {
       return failure("decision_not_found", 404);
@@ -198,7 +197,7 @@ export class BeholderDecision extends DurableObject<BeholderEnv> {
     }
     const requestBody = JSON.stringify({
       model: this.env.BEHOLDER_MODEL, messages, stream: false,
-      thinking: { type: state.variant === "primary" ? "disabled" : "enabled" },
+      thinking: { type: "disabled" },
       response_format: { type: "json_object" }, tools, tool_choice: "auto",
     });
     if (encoder.encode(requestBody).byteLength > MAX_MODEL_REQUEST) {
