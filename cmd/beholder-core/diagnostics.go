@@ -36,7 +36,7 @@ func writeCoreDiagnostic(writer io.Writer, kind, traceID, threadID string, respo
 		return
 	}
 	switch kind {
-	case "execution-lifecycle", "prompt-observation", "host-observation", "execution-root", "request-observation", "ssh-proxy-lease", "ssh-client-lease", "agent-binding-consume", "agent-operation", "direct-operation", "human-outcome":
+	case "harness-evidence", "execution-lifecycle", "prompt-observation", "host-observation", "execution-root", "request-observation", "ssh-proxy-lease", "ssh-client-lease", "agent-binding-consume", "agent-operation", "direct-operation", "human-outcome":
 	default:
 		kind = "unknown-request"
 	}

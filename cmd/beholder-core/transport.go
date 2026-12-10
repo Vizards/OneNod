@@ -425,10 +425,49 @@ func (coordinator *transportCoordinator) checkDirectOperation(
 	peer processChain,
 	requesterDeviceIDs ...string,
 ) wireResponse {
-	if coordinator == nil || !safeJoinKey(threadID) || !safeJoinKey(nonce) ||
-		!validOperationTarget(target) || len(peer.Nodes) == 0 {
+	if coordinator == nil || !safeJoinKey(nonce) || !validOperationTarget(target) || len(peer.Nodes) == 0 {
 		return transportError("direct-operation-invalid")
 	}
+	var checked wireResponse
+	if store := coordinator.broker.nativeForPeer(peer); store != nil {
+		if len(requesterDeviceIDs) != 1 || (coordinator.broker.trustMode == "production" && !coordinator.agentIdentity.matches(peer.Nodes[0].Path)) {
+			return transportError("unverified-harness-requester")
+		}
+		checked = coordinator.broker.admitNative(store, peer, nonce, target)
+	} else {
+		if !safeJoinKey(threadID) {
+			return transportError("direct-operation-invalid")
+		}
+		checked = coordinator.collectCodexDirectOperation(threadID, nonce, target, peer)
+	}
+	threadID, nonce = "", ""
+	if !checked.Accepted {
+		if checked.Envelope == nil {
+			return checked
+		}
+		evidenceID := coordinator.broker.recordShadowEscalationWithEvidence(&checked, target)
+		coordinator.registerOutcome(evidenceID, target, peer.Nodes[0])
+		if checked.ErrorCode != nil {
+			response := transportError(*checked.ErrorCode)
+			response.EvidenceID = evidenceID
+			response.BindingAttempt = checked.BindingAttempt
+			return response
+		}
+		response := transportError("task-binding-unverified")
+		response.EvidenceID = evidenceID
+		return response
+	}
+	requesterDeviceID := ""
+	if len(requesterDeviceIDs) == 1 {
+		requesterDeviceID = requesterDeviceIDs[0]
+	}
+	checked.Disposition, checked.EvidenceID, checked.Authorization =
+		coordinator.broker.runGatekeeperWithEvidence(&checked, target, requesterDeviceID)
+	coordinator.registerOutcome(checked.EvidenceID, target, peer.Nodes[0])
+	return checked
+}
+
+func (coordinator *transportCoordinator) collectCodexDirectOperation(threadID, nonce string, target operationTarget, peer processChain) wireResponse {
 	bound := coordinator.broker.registerLatestExecutionRoot(threadID, "direct", peer)
 	encodedTarget, err := json.Marshal(target)
 	if err != nil {
@@ -460,27 +499,6 @@ func (coordinator *transportCoordinator) checkDirectOperation(
 			SchemaVersion: protocolSchemaVersion, Envelope: &envelope, BindingAttempt: bound.BindingAttempt,
 		}, code)
 	}
-	threadID, nonce = "", ""
-	if !checked.Accepted {
-		evidenceID := coordinator.broker.recordShadowEscalationWithEvidence(&checked, target)
-		coordinator.registerOutcome(evidenceID, target, peer.Nodes[0])
-		if checked.ErrorCode != nil {
-			response := transportError(*checked.ErrorCode)
-			response.EvidenceID = evidenceID
-			response.BindingAttempt = checked.BindingAttempt
-			return response
-		}
-		response := transportError("task-binding-unverified")
-		response.EvidenceID = evidenceID
-		return response
-	}
-	requesterDeviceID := ""
-	if len(requesterDeviceIDs) == 1 {
-		requesterDeviceID = requesterDeviceIDs[0]
-	}
-	checked.Disposition, checked.EvidenceID, checked.Authorization =
-		coordinator.broker.runGatekeeperWithEvidence(&checked, target, requesterDeviceID)
-	coordinator.registerOutcome(checked.EvidenceID, target, peer.Nodes[0])
 	return checked
 }
 

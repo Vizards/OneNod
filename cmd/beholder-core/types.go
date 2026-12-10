@@ -80,6 +80,7 @@ type requestObservation struct {
 }
 
 type wireRequest struct {
+	HarnessEvent      *harnessEvent         `json:"harness_event,omitempty"`
 	Lifecycle         *lifecycleObservation `json:"lifecycle,omitempty"`
 	TraceID           string                `json:"trace_id,omitempty"`
 	SchemaVersion     int                   `json:"schema_version"`
@@ -111,6 +112,7 @@ type beholderAuthorization struct {
 }
 
 type wireResponse struct {
+	HarnessMatch           *harnessMatch             `json:"harness_match,omitempty"`
 	BindingAttempt         *executionBindingAttempt  `json:"binding_attempt,omitempty"`
 	ModelCalled            *bool                     `json:"model_called,omitempty"`
 	DecisionErrorCode      *string                   `json:"decision_error_code,omitempty"`
@@ -126,6 +128,7 @@ type wireResponse struct {
 	Envelope               *evidenceEnvelope         `json:"envelope,omitempty"`
 	contextTurnRef         string                    `json:"-"`
 	contextToolUseRef      string                    `json:"-"`
+	approvalSource         *approvalSource           `json:"-"`
 	decisionContext        *transientDecisionContext `json:"-"`
 	decisionTranscriptPath string                    `json:"-"`
 	decisionCWD            string                    `json:"-"`
@@ -159,6 +162,10 @@ func (response *wireResponse) clearTransient() {
 		response.decisionContext.clear()
 	}
 	response.decisionContext = nil
+	if response.approvalSource != nil {
+		clear(response.approvalSource.snapshot.Data)
+	}
+	response.approvalSource = nil
 	response.decisionTranscriptPath = ""
 	response.decisionCWD = ""
 }

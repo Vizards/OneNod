@@ -20,6 +20,13 @@ import (
 // used encoding/json's sorted object keys; its in-memory reader remains available
 // solely for replaying those existing bundles.
 const IndexedFormat = "indexed-jsonl-v1"
+const AgyIndexedFormat = "agy-indexed-jsonl-v1"
+
+// Native captures have no Codex transcript path. Earlier builds stored only
+// hook receipts; both generations use the standard indexed record schema.
+func IsNativeHookSnapshot(source string) bool {
+	return source == "native-history-v1" || source == "native-hook-receipts-v1"
+}
 
 type span struct {
 	offset, bytes int64
@@ -27,6 +34,7 @@ type span struct {
 }
 type indexedRecord struct{ raw, payload span }
 type fileStore struct {
+	format       string
 	raw, payload *os.File
 	directory    string
 	size         int64
@@ -50,6 +58,13 @@ func (r contextReader) Read(p []byte) (int, error) {
 // No live path is retained or opened by a tool. Memory is proportional to record
 // metadata and returned pages, including when one record exceeds the old limit.
 func Freeze(ctx context.Context, source io.Reader, request, binding string) (*Store, error) {
+	return FreezeFormat(ctx, IndexedFormat, source, request, binding)
+}
+
+func FreezeFormat(ctx context.Context, format string, source io.Reader, request, binding string) (*Store, error) {
+	if format != IndexedFormat && format != AgyIndexedFormat {
+		return nil, errors.New("unsupported transcript format")
+	}
 	if !utf8.ValidString(request) || !json.Valid([]byte(request)) {
 		return nil, errors.New("invalid retrieval request encoding")
 	}
@@ -57,7 +72,7 @@ func Freeze(ctx context.Context, source io.Reader, request, binding string) (*St
 	if err != nil {
 		return nil, err
 	}
-	f := &fileStore{directory: dir}
+	f := &fileStore{directory: dir, format: format}
 	success := false
 	defer func() {
 		if !success {
@@ -209,6 +224,32 @@ func (s *Store) index(ctx context.Context) error {
 		}
 		entry := &f.records[i]
 		parserReader.Reset(contextReader{ctx, io.NewSectionReader(f.raw, entry.raw.offset, entry.raw.bytes)})
+		if f.format == AgyIndexedFormat {
+			// Core caps an entire agy snapshot at 1 MiB. Keep the original
+			// native line as its payload so paging, search and replay agree.
+			var row struct {
+				Type, Source string
+				Step         *int   `json:"step_index"`
+				Created      string `json:"created_at"`
+			}
+			if err := json.NewDecoder(parserReader).Decode(&row); err != nil || row.Step == nil || *row.Step != i {
+				return errors.New("invalid agy record")
+			}
+			r := Record{ID: fmt.Sprintf("L%d", i+1), Line: i + 1, Kind: "runtime", RecordType: row.Type, Timestamp: row.Created}
+			r.when, _ = time.Parse(time.RFC3339Nano, row.Created)
+			if row.Type == "USER_INPUT" && row.Source == "USER_EXPLICIT" {
+				turn = fmt.Sprintf("agy-step-%d", i)
+				r.Kind = "message"
+				r.Role = "user"
+			}
+			if row.Type == "PLANNER_RESPONSE" && row.Source == "MODEL" {
+				r.Kind = "message"
+				r.Role = "assistant"
+			}
+			r.TurnID = turn
+			s.records = append(s.records, r)
+			continue
+		}
 		p := newJSONStream(parserReader, writer)
 		err := p.envelope()
 		r := Record{ID: fmt.Sprintf("L%d", i+1), Line: i + 1, Kind: "runtime", TurnID: turn}
@@ -270,7 +311,7 @@ func (s *Store) index(ctx context.Context) error {
 
 func (s *Store) recordSource(r Record, raw bool) (*os.File, span) {
 	entry := s.files.records[r.Line-1]
-	if raw || r.ParseError == "invalid-session-envelope" {
+	if s.files.format == AgyIndexedFormat || raw || r.ParseError == "invalid-session-envelope" {
 		return s.files.raw, entry.raw
 	}
 	return s.files.payload, entry.payload

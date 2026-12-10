@@ -17,6 +17,8 @@ import (
 )
 
 type broker struct {
+	nativeStores          []*nativeEvidenceStore
+	harnessFixture        *harnessFixture
 	transportLog          *transportLog
 	promptLedger          *promptLedger
 	mu                    sync.Mutex
@@ -93,6 +95,7 @@ func newBrokerWithKey(
 		nonces:              map[string]string{},
 		allowedUID:          uint32(os.Getuid()), socketOwnerUID: -1,
 	}
+	broker.nativeStores = []*nativeEvidenceStore{{harness: "dsh", sessions: map[string]*nativeSession{}}}
 	broker.epochRef = broker.keyedRef("broker-epoch", keyCopy)
 	return broker, nil
 }
@@ -109,6 +112,11 @@ func (broker *broker) configureProductionUser(uid int) error {
 func (broker *broker) close() {
 	if broker == nil {
 		return
+	}
+	for _, s := range broker.nativeStores {
+		if s.root != nil {
+			s.root.Close()
+		}
 	}
 	broker.contexts.close()
 	if broker.authority != nil {

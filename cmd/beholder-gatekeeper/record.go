@@ -85,7 +85,6 @@ func (service *gatekeeperService) writeRecord(
 	response localDecisionResponse,
 	metrics contextMetrics,
 	httpStatus int,
-	comparisonResults ...modelCallResult,
 ) {
 	if service.records == nil {
 		return
@@ -138,8 +137,6 @@ func (service *gatekeeperService) writeRecord(
 		RawToolInputStored:        fullSourceStored && len(request.ToolInput) > 0,
 		RawModelResponseStored:    presence.response && response.ModelCalled,
 		RawReasoningContentStored: presence.response && response.ReasoningPresent,
-		ComparisonRequestStored:   presence.comparisonRequest,
-		ComparisonResponseStored:  presence.comparisonResponse,
 		CredentialMaterialStored:  false,
 		EvidenceID:                evidenceID, EvidenceState: presence.state,
 		PrimaryVariant:   primaryVariantName,
@@ -149,34 +146,11 @@ func (service *gatekeeperService) writeRecord(
 		AttributionConflicts:      append([]string(nil), evidence.AttributionConflicts...),
 		ObservedFeatureGroups:     append([]string(nil), evidence.ObservedFeatureGroups...),
 	}
-	if len(comparisonResults) == 1 {
-		comparison := comparisonResults[0]
-		record.Comparison = &comparisonDecisionRecord{
-			Variant: comparisonVariantName, ThinkingType: comparisonModelVariant.thinkingType,
-			Decision: comparison.decision, Reason: comparison.reason,
-			ErrorCode: optionalString(comparison.errorCode), ModelUsed: comparison.modelUsed,
-			ModelCalled: comparison.modelCalled, ModelTransport: comparison.modelTransport,
-			TransportDetail: optionalString(comparison.transportDetail), ResponseShape: comparison.responseShape,
-			ScopeResolution:  comparison.scopeResolution,
-			EvidenceRefs:     append([]string(nil), comparison.evidenceRefs...),
-			ReasoningPresent: comparison.reasoningPresent, ReasoningBytes: comparison.reasoningBytes,
-			ReasoningTokens: comparison.reasoningTokens, FinishReason: comparison.finishReason,
-			LatencyMS: comparison.latencyMS, HTTPStatus: comparison.httpStatus,
-			ModelRounds: comparison.modelRounds, ToolCalls: comparison.toolCalls, ToolLatencyMS: comparison.toolLatencyMS,
-			EvidenceRefDiagnostics: append([]string(nil), comparison.evidenceRefDiagnostics...),
-		}
-		if record.Comparison.EvidenceRefs == nil {
-			record.Comparison.EvidenceRefs = []string{}
-		}
-	}
 	if service.workerMayPath != "" {
 		record.GatekeeperVersion = workerGatekeeperVersion
 		record.Reason = "Decision recorded by the Beholder Worker."
 		record.RawModelResponseStored = false
 		record.RawReasoningContentStored = false
-		if record.Comparison != nil {
-			record.Comparison.Reason = "Comparison recorded by the Beholder Worker."
-		}
 	}
 	if record.EvidenceRefs == nil {
 		record.EvidenceRefs = []string{}

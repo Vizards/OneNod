@@ -262,6 +262,9 @@ func handleBrokerConnectionWithTransport(
 			peer.Nodes[0].RealUID != broker.allowedUID) {
 		return "", brokerConnectionFailure{code: "peer-uid-mismatch"}
 	}
+	if broker.harnessFixture != nil {
+		return broker.harnessFixture.handle(connection, peer)
+	}
 	decoder := json.NewDecoder(io.LimitReader(connection, maximumWireSize+1))
 	decode := observation.begin("request-decode", deadline, deadlineAt)
 	err = decoder.Decode(&request)
@@ -269,6 +272,9 @@ func handleBrokerConnectionWithTransport(
 	decode.finish(err)
 	if err != nil || request.SchemaVersion != protocolSchemaVersion {
 		return "", brokerConnectionFailure{code: "invalid-wire-request"}
+	}
+	if (request.HarnessEvent != nil) != (request.Kind == "harness-evidence") {
+		return "", brokerConnectionFailure{code: "invalid-harness-evidence"}
 	}
 	if request.Kind != "execution-lifecycle" && request.Lifecycle != nil {
 		return "", brokerConnectionFailure{code: "invalid-wire-request"}
@@ -288,6 +294,18 @@ func handleBrokerConnectionWithTransport(
 	}
 	handler = observation.begin("request-handler", 0)
 	switch request.Kind {
+	case "harness-evidence":
+		var store *nativeEvidenceStore
+		for _, candidate := range broker.nativeStores {
+			if candidate.harness == request.HarnessEvent.Harness {
+				store = candidate
+				break
+			}
+		}
+		if store == nil || request.Host != nil || request.Prompt != nil || request.Request != nil || !emptyTransportWireFields(request) {
+			return "", brokerConnectionFailure{code: "unsupported-harness-evidence"}
+		}
+		response = broker.observeNative(store, *request.HarnessEvent, peer)
 	case "execution-lifecycle":
 		if request.Lifecycle == nil || request.Host != nil || request.Prompt != nil || request.Request != nil || !emptyTransportWireFields(request) {
 			return "", brokerConnectionFailure{code: "invalid-lifecycle-request"}
@@ -359,7 +377,7 @@ func handleBrokerConnectionWithTransport(
 		request.Binding = ""
 		request.RequesterDeviceID = ""
 	case "direct-operation":
-		if transport == nil || request.ThreadID == "" || request.Nonce == "" || request.Operation == nil ||
+		if transport == nil || (request.ThreadID == "" && len(broker.nativeStores) == 0) || request.Nonce == "" || request.Operation == nil ||
 			request.ToolRef != "" || request.Purpose != "" || request.Binding != "" || request.Prompt != nil ||
 			request.Host != nil || request.Request != nil {
 			return "", brokerConnectionFailure{code: "invalid-direct-operation"}

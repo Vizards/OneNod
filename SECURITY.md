@@ -75,7 +75,7 @@ or mismatched authorization creates an ordinary pending request for human
 review; it never grants access.
 
 The synchronous thinking-disabled decision is the only model result eligible
-for this authority. Any comparison decision is observability-only. Setting the
+for this authority. Setting the
 mode to `human-only` disables model authority and preserves the Passkey approval
 path. The root Core key and the Gateway deployment configuration are therefore
 part of the trusted computing base whenever this optional mode is enabled.
@@ -126,6 +126,38 @@ deployment confirmation. Its dogfooding limitations are explicit:
   This is a deliberate dogfooding concession, not proof of a call-to-spawn
   mapping. Existing process bindings cannot switch tasks; runtime/transcript
   identity conflicts and request replay still prevent authority.
+- The opt-in agy adapter treats the full user message received by the native
+  harness as intent evidence. A host that edits that message can influence
+  the decision. Core checks the process lifetime, explicit turn and shell
+  tool for standalone and embedded agy. A vendor signature and configured
+  build pin supply additional evidence for production signing. It freezes
+  visible messages and native tool calls and results at the shell invocation
+  (up to 1 MiB). It correlates a direct
+  requester under that runtime, and rechecks the binding before signing.
+  A shared runtime serving multiple session IDs is ineligible. Native hooks
+  and same-user files still have the call-to-spawn limitations above. The
+  model can return an incorrect decision or an invalid response. Interactive
+  approval handles missing evidence and invalid responses.
+- The opt-in Claude Code adapter uses the same trust boundary for the CLI
+  and hosts that run a signed Claude executable. Core pins each build and
+  pairs each native user submission with the matching primary transcript
+  message. Intent includes the full text Claude received from the host.
+  A protected Bash hook supplies the pending tool ID and arguments. The
+  model can retrieve visible assistant replies and completed tool exchanges
+  from the same primary transcript, indexed by Claude tool-use ID. The
+  adapter omits attachments and hidden reasoning. A missing receipt,
+  an unsupported user content block, compacted history or ambiguous execution
+  sends the request to interactive approval. The same-user file and
+  call-to-spawn limitations also apply here.
+- The native DSH adapter observes fresh-session text tagged as user input by
+  DSH, plus the visible conversation and tool exchanges in that agent’s
+  session at the pending shell invocation. OneNod cannot identify the person
+  or program that submitted the message to the host. Core binds observations
+  to the managed worker's immediate parent and the independently observed
+  request process. Gatekeeper can evaluate an unregistered or unsigned
+  runtime. A model allow based solely on these self-reported observations
+  requires human confirmation for production credential release. The public
+  fixture service cannot configure a signing authority.
 - Working directory, command keywords and history length do not independently
   decide user authorization. The model receives source-labelled context and
   declared coverage gaps, including different task and execution directories.
@@ -133,7 +165,7 @@ deployment confirmation. Its dogfooding limitations are explicit:
   original context through six read-only tools over one immutable request-time
   snapshot; no history is prefetched or summarized. Tools cannot open a new
   path, query another task or execute a command. Cursors bind the request and
-  snapshot; parallel calls and model variants do not share mutable query state.
+  snapshot; each tool call has independent query state.
   The model may nevertheless miss a human constraint, choose poor search terms,
   misread provenance or stop prematurely. Complete history delivery is not
   guaranteed, and messages appended after admission are outside this snapshot.
@@ -144,11 +176,11 @@ deployment confirmation. Its dogfooding limitations are explicit:
   transcript byte size alone no longer blocks model review. Search and paging
   use bounded buffers, and concurrent requests have separate frozen sources.
   Original snapshots remain durably stored; temporary derived files live until
-  both model variants finish. Total disk use and indexing time still grow with
+  the decision completes. Total disk use and indexing time still grow with
   history, and same-user files are not an independent authority. Exceeding
   these bounds or receiving malformed provider output retains PWA approval.
-  Thinking-enabled observation cannot change authority; it is skipped when its
-  separate capacity is full. Per-round evidence and replay expose retrieval
+  Each DeepSeek approval runs a single thinking-disabled decision.
+  Per-round evidence and replay expose retrieval
   behavior but cannot prove that a model decision is correct.
 - The provider's response `model` field is audit metadata and does not decide
   whether a result is accepted. It may differ from the configured request alias

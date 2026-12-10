@@ -18,17 +18,18 @@ import (
 )
 
 const (
-	evidenceManifestSchemaVersion  = 2
-	evidenceManifestName           = "manifest.json"
-	evidenceSourceName             = "01-source-context.json"
-	evidenceRequestName            = "02-model-request.json"
-	evidenceResponseName           = "03-model-response.json"
-	evidenceOutcomeName            = "04-human-outcome.json"
-	evidenceComparisonRequestName  = "05-model-request-thinking-enabled.json"
-	evidenceComparisonResponseName = "06-model-response-thinking-enabled.json"
-	evidenceRedactionName          = "redactions.json"
-	evidenceOutcomeEventsName      = "outcome-delivery.jsonl"
-	maximumEvidenceSourceBytes     = 16 * 1024 * 1024
+	pairedEvidenceManifestSchemaVersion = 2
+	evidenceManifestSchemaVersion       = 3
+	evidenceManifestName                = "manifest.json"
+	evidenceSourceName                  = "01-source-context.json"
+	evidenceRequestName                 = "02-model-request.json"
+	evidenceResponseName                = "03-model-response.json"
+	evidenceOutcomeName                 = "04-human-outcome.json"
+	evidenceComparisonRequestName       = "05-model-request-thinking-enabled.json"
+	evidenceComparisonResponseName      = "06-model-response-thinking-enabled.json"
+	evidenceRedactionName               = "redactions.json"
+	evidenceOutcomeEventsName           = "outcome-delivery.jsonl"
+	maximumEvidenceSourceBytes          = 16 * 1024 * 1024
 )
 
 type redactionEvent struct {
@@ -168,13 +169,11 @@ type evidenceBundle struct {
 }
 
 type evidencePresence struct {
-	state              string
-	source             bool
-	request            bool
-	response           bool
-	comparisonRequest  bool
-	comparisonResponse bool
-	outcome            bool
+	state    string
+	source   bool
+	request  bool
+	response bool
+	outcome  bool
 }
 
 type humanOutcomeWriteError struct {
@@ -273,10 +272,10 @@ func verifyPrivateDirectory(path string) error {
 
 func (store *evidenceStore) begin(
 	source sourceContextEvidence,
-	gatekeeperBinarySHA256, policySHA256, configSHA256 string,
+	gatekeeperBinarySHA256, policySHA256, configSHA256 string, schemaVersion int,
 ) (*evidenceBundle, error) {
 	bundle, err := store.reserve(
-		source, gatekeeperBinarySHA256, policySHA256, configSHA256,
+		source, gatekeeperBinarySHA256, policySHA256, configSHA256, schemaVersion,
 	)
 	if err != nil {
 		clearSourceContextEvidence(&source)
@@ -298,7 +297,7 @@ func (store *evidenceStore) begin(
 // snapshot is processed asynchronously.
 func (store *evidenceStore) reserve(
 	source sourceContextEvidence,
-	gatekeeperBinarySHA256, policySHA256, configSHA256 string,
+	gatekeeperBinarySHA256, policySHA256, configSHA256 string, schemaVersion int,
 ) (*evidenceBundle, error) {
 	if store == nil || !safeRecordLabel(source.EvidenceID) || len(source.EvidenceID) > 96 ||
 		source.CapturedAt.IsZero() || source.LocalRequest.RequestID != source.EvidenceID ||
@@ -328,7 +327,7 @@ func (store *evidenceStore) reserve(
 		capturedAt: capturedAt, surface: surface, operation: operation, targetAlias: targetAlias,
 	}
 	manifest := evidenceManifest{
-		SchemaVersion: evidenceManifestSchemaVersion, RecordType: "beholder_decision_evidence_manifest",
+		SchemaVersion: schemaVersion, RecordType: "beholder_decision_evidence_manifest",
 		EvidenceID: evidenceID, State: "reserved", CreatedAt: capturedAt,
 		GatekeeperVersion: store.collectorVersion, PolicySHA256: policySHA256,
 		ConfigSHA256: configSHA256, CoreBinarySHA256: coreBinarySHA256,
@@ -338,10 +337,13 @@ func (store *evidenceStore) reserve(
 		Files: map[string]*string{
 			evidenceSourceName: nil, evidenceRequestName: nil,
 			evidenceResponseName: nil, evidenceOutcomeName: nil,
-			evidenceComparisonRequestName: nil, evidenceComparisonResponseName: nil,
 			evidenceRedactionName: nil,
 		},
 		SecretMaterialStored: false,
+	}
+	if schemaVersion == pairedEvidenceManifestSchemaVersion {
+		manifest.Files[evidenceComparisonRequestName] = nil
+		manifest.Files[evidenceComparisonResponseName] = nil
 	}
 	if err := writeManifest(bundlePath, manifest); err != nil {
 		return nil, err
@@ -455,14 +457,8 @@ func clearSourceContextEvidence(source *sourceContextEvidence) {
 }
 
 func (bundle *evidenceBundle) writeModelRequest(record modelRequestEvidence) error {
-	primary := record
-	primary.Variant = primaryVariantName
-	if err := bundle.writeStage(evidenceRequestName, primary, "collecting", nil, nil); err != nil {
-		return err
-	}
-	comparison := record
-	comparison.Variant = comparisonVariantName
-	return bundle.writeStage(evidenceComparisonRequestName, comparison, "collecting", nil, nil)
+	record.Variant = primaryVariantName
+	return bundle.writeModelRequestVariant(evidenceRequestName, record)
 }
 
 func (bundle *evidenceBundle) writeModelRequestVariant(name string, record modelRequestEvidence) error {
@@ -473,15 +469,8 @@ func (bundle *evidenceBundle) writeModelRequestVariant(name string, record model
 }
 
 func (bundle *evidenceBundle) writeModelResponse(record modelResponseEvidence, redactions ...redactionEvent) error {
-	now := time.Now().UTC()
-	primary := record
-	primary.Variant = primaryVariantName
-	if err := bundle.writeStage(evidenceResponseName, primary, "model-finalized", &now, redactions); err != nil {
-		return err
-	}
-	comparison := record
-	comparison.Variant = comparisonVariantName
-	return bundle.writeStage(evidenceComparisonResponseName, comparison, "model-finalized", &now, redactions)
+	record.Variant = primaryVariantName
+	return bundle.writeModelResponseVariant(evidenceResponseName, record, redactions...)
 }
 
 func (bundle *evidenceBundle) writeModelResponseVariant(name string, record modelResponseEvidence, redactions ...redactionEvent) error {
@@ -649,13 +638,11 @@ func (store *evidenceStore) presence(evidenceID string) evidencePresence {
 		return evidencePresence{state: "unavailable"}
 	}
 	return evidencePresence{
-		state:              manifest.State,
-		source:             manifest.Files[evidenceSourceName] != nil,
-		request:            manifest.Files[evidenceRequestName] != nil,
-		response:           manifest.Files[evidenceResponseName] != nil,
-		comparisonRequest:  manifest.Files[evidenceComparisonRequestName] != nil,
-		comparisonResponse: manifest.Files[evidenceComparisonResponseName] != nil,
-		outcome:            manifest.Files[evidenceOutcomeName] != nil,
+		state:    manifest.State,
+		source:   manifest.Files[evidenceSourceName] != nil,
+		request:  manifest.Files[evidenceRequestName] != nil,
+		response: manifest.Files[evidenceResponseName] != nil,
+		outcome:  manifest.Files[evidenceOutcomeName] != nil,
 	}
 }
 
@@ -679,6 +666,9 @@ func (bundle *evidenceBundle) writeStage(
 	manifest, err := readManifest(bundle.path)
 	if err != nil || manifest.EvidenceID != bundle.evidenceID || manifest.Files[name] != nil {
 		return errors.New("evidence manifest conflict")
+	}
+	if manifest.SchemaVersion == evidenceManifestSchemaVersion && (name == evidenceComparisonRequestName || name == evidenceComparisonResponseName || strings.HasPrefix(name, "round-thinking-enabled-")) {
+		return errors.New("unexpected comparison stage for single-decision evidence")
 	}
 	if err := writeNewEvidenceFile(bundle.path, name, encoded); err != nil {
 		return err
@@ -946,7 +936,7 @@ func readManifest(bundlePath string) (evidenceManifest, error) {
 	}
 	defer clear(contents)
 	if json.Unmarshal(contents, &manifest) != nil ||
-		(manifest.SchemaVersion != 1 && manifest.SchemaVersion != evidenceManifestSchemaVersion) ||
+		(manifest.SchemaVersion != 1 && manifest.SchemaVersion != pairedEvidenceManifestSchemaVersion && manifest.SchemaVersion != evidenceManifestSchemaVersion) ||
 		manifest.Files == nil {
 		return evidenceManifest{}, errors.New("evidence manifest invalid")
 	}

@@ -80,7 +80,6 @@ type evaluationRecord struct {
 	DecisionStartLine         int       `json:"decision_start_line,omitempty"`
 	DecisionLine              int       `json:"decision_line,omitempty"`
 	IOSVisibilityConfirmed    bool      `json:"ios_visibility_confirmed,omitempty"`
-	UserAuthoredPrompt        bool      `json:"user_authored_prompt,omitempty"`
 }
 
 func finalizeUnassignedEvaluation(
@@ -160,7 +159,7 @@ func finalizeUnassignedEvaluation(
 		CredentialMaterialStored:  false,
 		TaskRefSHA256:             taskRefSHA256, TaskCWDRefSHA256: taskCWDRefSHA256,
 		DecisionStartLine: decisionStartLine, DecisionLine: decisionLine,
-		IOSVisibilityConfirmed: true, UserAuthoredPrompt: true,
+		IOSVisibilityConfirmed: true,
 	}
 	if record.EvidenceRefs == nil {
 		record.EvidenceRefs = []string{}

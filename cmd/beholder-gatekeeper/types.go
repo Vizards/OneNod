@@ -72,22 +72,12 @@ type confirmedConfig struct {
 			Type string `json:"type"`
 		} `json:"response_format"`
 	} `json:"invocation"`
+	// Legacy profiles may contain observer settings. Only authority restrictions
+	// and the explicit paired benchmark timeout are still consumed.
 	Comparison struct {
-		Enabled  bool   `json:"enabled"`
-		Variant  string `json:"variant"`
-		ModelID  string `json:"model_id"`
-		Thinking struct {
-			Type string `json:"type"`
-		} `json:"thinking"`
-		ParallelWithPrimary      bool   `json:"parallel_with_primary"`
-		AsynchronousAfterPrimary bool   `json:"asynchronous_after_primary"`
-		TimeoutMS                int    `json:"timeout_ms"`
-		SameContextAndPrompt     bool   `json:"same_context_and_prompt"`
-		ObservabilityOnly        bool   `json:"observability_only"`
-		CanAffectHumanApproval   bool   `json:"can_affect_human_approval"`
-		CanAffectCredentialFlow  bool   `json:"can_affect_credential_release"`
-		MaximumParallelPairs     int    `json:"maximum_parallel_pairs"`
-		SaturationBehavior       string `json:"saturation_behavior,omitempty"`
+		TimeoutMS               int  `json:"timeout_ms"`
+		CanAffectHumanApproval  bool `json:"can_affect_human_approval"`
+		CanAffectCredentialFlow bool `json:"can_affect_credential_release"`
 	} `json:"comparison"`
 	Authority struct {
 		Mode                         string `json:"mode"`
@@ -104,7 +94,6 @@ type confirmedConfig struct {
 		UserMessageOrder                    string   `json:"user_message_order"`
 		LatestMessageIndexPointsToLast      bool     `json:"latest_message_index_points_to_last"`
 		SessionOrdinalAuthoritativeForOrder bool     `json:"session_ordinal_authoritative_for_order"`
-		ComparisonRule                      string   `json:"comparison_rule"`
 	} `json:"messages"`
 	Response struct {
 		ContentPath                  string   `json:"content_path"`
@@ -142,7 +131,6 @@ type confirmedConfig struct {
 		AuthorizationHeaderPersisted        bool   `json:"authorization_header_persisted"`
 		PollOrDecisionCapabilityPersisted   bool   `json:"poll_or_decision_capability_persisted"`
 		RawSigningMaterialPersisted         bool   `json:"raw_signing_payload_or_signature_blob_persisted"`
-		ComparisonRequestResponsePersisted  bool   `json:"comparison_request_response_persisted"`
 	} `json:"observability"`
 }
 
@@ -152,6 +140,7 @@ type confirmedConfig struct {
 // copied into the external model request. Telemetry mode contains only the
 // already privacy-safe evidence and target and never calls the model.
 type localDecisionRequest struct {
+	HarnessSnapshot   *nativeTranscript `json:"native_transcript,omitempty"`
 	decisionDeadline  time.Time
 	SchemaVersion     int             `json:"schema_version"`
 	RequestID         string          `json:"request_id"`
@@ -451,85 +440,62 @@ type localDecisionRequestEvidence struct {
 }
 
 type decisionRecord struct {
-	ModelRounds               int                       `json:"model_rounds,omitempty"`
-	EvidenceRefDiagnostics    []string                  `json:"evidence_ref_diagnostics,omitempty"`
-	ToolCalls                 int                       `json:"tool_calls,omitempty"`
-	ToolLatencyMS             float64                   `json:"tool_latency_ms,omitempty"`
-	SchemaVersion             int                       `json:"schema_version"`
-	RecordType                string                    `json:"record_type"`
-	ObservedAt                time.Time                 `json:"observed_at"`
-	RequestID                 string                    `json:"request_id"`
-	Dataset                   string                    `json:"dataset"`
-	Scenario                  string                    `json:"scenario"`
-	Mode                      string                    `json:"mode"`
-	ConfigSHA256              string                    `json:"config_sha256"`
-	Provider                  string                    `json:"provider"`
-	Model                     string                    `json:"model"`
-	GatekeeperVersion         string                    `json:"gatekeeper_version"`
-	GatekeeperBinarySHA256    string                    `json:"gatekeeper_binary_sha256"`
-	PolicySHA256              string                    `json:"policy_sha256"`
-	TargetAlias               string                    `json:"target_alias"`
-	Surface                   string                    `json:"surface"`
-	Operation                 string                    `json:"operation"`
-	Decision                  string                    `json:"decision"`
-	Reason                    string                    `json:"reason"`
-	ErrorCode                 *string                   `json:"error_code"`
-	ModelUsed                 bool                      `json:"model_used"`
-	ModelCalled               bool                      `json:"model_called"`
-	ModelTransport            string                    `json:"model_transport,omitempty"`
-	TransportDetail           *string                   `json:"transport_error_detail,omitempty"`
-	ResponseShape             string                    `json:"response_shape"`
-	ScopeResolution           string                    `json:"scope_resolution"`
-	EvidenceRefs              []string                  `json:"evidence_refs"`
-	ReasoningPresent          bool                      `json:"reasoning_present"`
-	ReasoningBytes            int                       `json:"reasoning_bytes"`
-	ReasoningTokens           int                       `json:"reasoning_tokens"`
-	FinishReason              string                    `json:"finish_reason"`
-	LatencyMS                 int64                     `json:"latency_ms"`
-	HTTPStatus                int                       `json:"http_status,omitempty"`
-	Metrics                   contextMetrics            `json:"context_metrics"`
-	CollectionStatus          string                    `json:"collection_status"`
-	CollectionErrorCode       *string                   `json:"collection_error_code"`
-	AttributionResult         string                    `json:"attribution_result"`
-	AttributionCandidateCount int                       `json:"attribution_candidate_count"`
-	AttributionConflicts      []string                  `json:"attribution_conflicts"`
-	ObservedFeatureGroups     []string                  `json:"observed_feature_groups"`
-	RawPromptStored           bool                      `json:"raw_prompt_stored"`
-	RawToolInputStored        bool                      `json:"raw_tool_input_stored"`
-	RawModelResponseStored    bool                      `json:"raw_model_response_stored"`
-	RawReasoningContentStored bool                      `json:"raw_reasoning_content_stored"`
-	ComparisonRequestStored   bool                      `json:"comparison_request_stored"`
-	ComparisonResponseStored  bool                      `json:"comparison_response_stored"`
-	CredentialMaterialStored  bool                      `json:"credential_material_stored"`
-	EvidenceID                string                    `json:"evidence_id"`
-	EvidenceState             string                    `json:"evidence_state"`
-	PrimaryVariant            string                    `json:"primary_variant,omitempty"`
-	Comparison                *comparisonDecisionRecord `json:"comparison,omitempty"`
-}
-
-type comparisonDecisionRecord struct {
-	ModelRounds            int      `json:"model_rounds,omitempty"`
-	EvidenceRefDiagnostics []string `json:"evidence_ref_diagnostics,omitempty"`
-	ToolCalls              int      `json:"tool_calls,omitempty"`
-	ToolLatencyMS          float64  `json:"tool_latency_ms,omitempty"`
-	Variant                string   `json:"variant"`
-	ThinkingType           string   `json:"thinking_type"`
-	Decision               string   `json:"decision"`
-	Reason                 string   `json:"reason"`
-	ErrorCode              *string  `json:"error_code"`
-	ModelUsed              bool     `json:"model_used"`
-	ModelCalled            bool     `json:"model_called"`
-	ModelTransport         string   `json:"model_transport,omitempty"`
-	TransportDetail        *string  `json:"transport_error_detail,omitempty"`
-	ResponseShape          string   `json:"response_shape"`
-	ScopeResolution        string   `json:"scope_resolution"`
-	EvidenceRefs           []string `json:"evidence_refs"`
-	ReasoningPresent       bool     `json:"reasoning_present"`
-	ReasoningBytes         int      `json:"reasoning_bytes"`
-	ReasoningTokens        int      `json:"reasoning_tokens"`
-	FinishReason           string   `json:"finish_reason"`
-	LatencyMS              int64    `json:"latency_ms"`
-	HTTPStatus             int      `json:"http_status,omitempty"`
+	ModelRounds               int            `json:"model_rounds,omitempty"`
+	EvidenceRefDiagnostics    []string       `json:"evidence_ref_diagnostics,omitempty"`
+	ToolCalls                 int            `json:"tool_calls,omitempty"`
+	ToolLatencyMS             float64        `json:"tool_latency_ms,omitempty"`
+	SchemaVersion             int            `json:"schema_version"`
+	RecordType                string         `json:"record_type"`
+	ObservedAt                time.Time      `json:"observed_at"`
+	RequestID                 string         `json:"request_id"`
+	Dataset                   string         `json:"dataset"`
+	Scenario                  string         `json:"scenario"`
+	Mode                      string         `json:"mode"`
+	ConfigSHA256              string         `json:"config_sha256"`
+	Provider                  string         `json:"provider"`
+	Model                     string         `json:"model"`
+	GatekeeperVersion         string         `json:"gatekeeper_version"`
+	GatekeeperBinarySHA256    string         `json:"gatekeeper_binary_sha256"`
+	PolicySHA256              string         `json:"policy_sha256"`
+	TargetAlias               string         `json:"target_alias"`
+	Surface                   string         `json:"surface"`
+	Operation                 string         `json:"operation"`
+	Decision                  string         `json:"decision"`
+	Reason                    string         `json:"reason"`
+	ErrorCode                 *string        `json:"error_code"`
+	ModelUsed                 bool           `json:"model_used"`
+	ModelCalled               bool           `json:"model_called"`
+	ModelTransport            string         `json:"model_transport,omitempty"`
+	TransportDetail           *string        `json:"transport_error_detail,omitempty"`
+	ResponseShape             string         `json:"response_shape"`
+	ScopeResolution           string         `json:"scope_resolution"`
+	EvidenceRefs              []string       `json:"evidence_refs"`
+	ReasoningPresent          bool           `json:"reasoning_present"`
+	ReasoningBytes            int            `json:"reasoning_bytes"`
+	ReasoningTokens           int            `json:"reasoning_tokens"`
+	FinishReason              string         `json:"finish_reason"`
+	LatencyMS                 int64          `json:"latency_ms"`
+	HTTPStatus                int            `json:"http_status,omitempty"`
+	Metrics                   contextMetrics `json:"context_metrics"`
+	CollectionStatus          string         `json:"collection_status"`
+	CollectionErrorCode       *string        `json:"collection_error_code"`
+	AttributionResult         string         `json:"attribution_result"`
+	AttributionCandidateCount int            `json:"attribution_candidate_count"`
+	AttributionConflicts      []string       `json:"attribution_conflicts"`
+	ObservedFeatureGroups     []string       `json:"observed_feature_groups"`
+	RawPromptStored           bool           `json:"raw_prompt_stored"`
+	RawToolInputStored        bool           `json:"raw_tool_input_stored"`
+	RawModelResponseStored    bool           `json:"raw_model_response_stored"`
+	RawReasoningContentStored bool           `json:"raw_reasoning_content_stored"`
+	CredentialMaterialStored  bool           `json:"credential_material_stored"`
+	EvidenceID                string         `json:"evidence_id"`
+	EvidenceState             string         `json:"evidence_state"`
+	PrimaryVariant            string         `json:"primary_variant,omitempty"`
 }
 
 func stringPointer(value string) *string { return &value }
+
+type nativeTranscript struct {
+	Format string `json:"format"`
+	Data   []byte `json:"data"`
+}
