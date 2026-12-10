@@ -295,7 +295,13 @@ func handleBrokerConnectionWithTransport(
 	handler = observation.begin("request-handler", 0)
 	switch request.Kind {
 	case "harness-evidence":
-		store := broker.nativeForPeer(peer)
+		var store *nativeEvidenceStore
+		for _, candidate := range broker.nativeStores {
+			if candidate.harness == request.HarnessEvent.Harness {
+				store = candidate
+				break
+			}
+		}
 		if store == nil || request.Host != nil || request.Prompt != nil || request.Request != nil || !emptyTransportWireFields(request) {
 			return "", brokerConnectionFailure{code: "unsupported-harness-evidence"}
 		}

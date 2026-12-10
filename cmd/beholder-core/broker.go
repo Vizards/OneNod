@@ -95,6 +95,7 @@ func newBrokerWithKey(
 		nonces:              map[string]string{},
 		allowedUID:          uint32(os.Getuid()), socketOwnerUID: -1,
 	}
+	broker.nativeStores = []*nativeEvidenceStore{{harness: "dsh", sessions: map[string]*nativeSession{}}}
 	broker.epochRef = broker.keyedRef("broker-epoch", keyCopy)
 	return broker, nil
 }
@@ -113,7 +114,9 @@ func (broker *broker) close() {
 		return
 	}
 	for _, s := range broker.nativeStores {
-		s.root.Close()
+		if s.root != nil {
+			s.root.Close()
+		}
 	}
 	broker.contexts.close()
 	if broker.authority != nil {

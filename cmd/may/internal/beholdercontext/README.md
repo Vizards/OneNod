@@ -106,11 +106,10 @@ separately from the requester. These observations feed the existing Gatekeeper
 policy, Core signature and Gateway verification.
 
 To opt in on macOS, configure Core's existing `serve` mode with
-`--agy-session-root` pointing to the native brain directory and one
+`--agy-session-root` pointing to the native brain directory. A session can
+submit evidence for model review with this setting alone. For production
+signing, Core's existing runtime check uses an optional
 `--agy-runtime <CDHash>=<absolute-executable-path>` per approved build.
-Register standalone and bundled executables independently. A new build
-needs a matching pin. Keep the existing managed worker, requester, model and
-authority configuration. The distributed installer does not add these pins.
 
 Configure the native `SessionStart`, `PreInvocation`, `PreToolUse`,
 `PostToolUse` and `Stop` hooks. All invoke the exact managed worker directly:
@@ -121,7 +120,7 @@ Configure the native `SessionStart`, `PreInvocation`, `PreToolUse`,
 
 Use the native `run_command` matcher for the two tool hooks. The remaining
 events use command hooks without a matcher. The worker has to run as a
-direct child of the pinned runtime. On the managed path it relays private
+direct child of the runtime. On the managed path it relays private
 evidence to Core. Keep its native hook response on stdout.
 
 Core checks the native user turn and shell command against the session's
@@ -138,9 +137,9 @@ requests under `run_command`; SSH and Git retain their existing bindings.
 Standalone Claude Code and an embedded Claude Code process use the same
 `--harness claude` worker. On macOS, set `--claude-session-root` to the
 absolute Claude projects directory (normally `~/.claude/projects` expanded
-for the requester). Add `--claude-runtime <CDHash>=<absolute-executable-path>`
-for each approved native build. Core checks the live Anthropic Developer
-ID signature and configured CDHash. A host can bundle its own copy or use the
+for the requester). This enables model review. For production signing,
+`--claude-runtime <CDHash>=<absolute-executable-path>` identifies each
+approved build. Core checks its live Developer ID signature and CDHash. A host can bundle its own copy or use the
 standalone executable. Both must load the native hooks.
 
 In the Claude settings loaded for the session, register command hooks for
@@ -166,3 +165,29 @@ as `native-hook-receipts-v1`. The pending call comes from `PreToolUse`
 because Claude can write its assistant tool record after the command starts.
 Overlapping tools, missing submissions, resumed sessions and compaction
 leave direct requests on the interactive approval path.
+
+## Native DSH sessions
+
+Load [the DSH Cordis adapter](../../../../adapters/dsh/onenod.mjs) in the
+active DSH composition. Use the same entry for a standalone profile and the
+DSH agent preset selected by an ACP host, including Lody.
+
+```yaml
+- name: /absolute/path/to/adapters/dsh/onenod.mjs
+  config:
+    worker: /absolute/path/to/beholder-e1-pretool-hook
+    socket: /absolute/path/to/core.sock
+```
+
+The adapter observes a fresh session's native user text and pending shell
+invocation. Core identifies the worker's parent and the requester's ancestry
+by PID and start time. Evidence includes the native session, turn and tool
+call and the independent credential operation. A shared runtime with
+conflicting session IDs, overlapping shell calls or a missing receipt
+requires human review. The host's original input method is unknown.
+
+Core can send this evidence to Gatekeeper without registering a DSH
+executable or signing its JavaScript entry point. In production, a positive
+model decision based only on harness-reported messages leaves the credential
+request pending. Isolated tests can exercise Gateway admission with a
+disposable authority and fictitious items.

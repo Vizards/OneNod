@@ -36,7 +36,7 @@ type approvalContext struct {
 
 type harnessAdapter func([]byte) (harnessEvent, error)
 
-var harnessAdapters = map[string]harnessAdapter{"codex": decodeCodexHook, "agy": decodeAgyHook, "claude": decodeClaudeHook}
+var harnessAdapters = map[string]harnessAdapter{"codex": decodeCodexHook, "agy": decodeAgyHook, "claude": decodeClaudeHook, "dsh": decodeDSHHook}
 
 func decodeCodexHook(raw []byte) (harnessEvent, error) {
 	var input hookInput
@@ -112,6 +112,29 @@ func decodeClaudeHook(raw []byte) (harnessEvent, error) {
 	return harnessEvent{Harness: "claude", Phase: phase, SessionID: v.Session, ToolID: v.ToolID, Context: &approvalContext{
 		EventName: v.Event, StartSource: v.Source, TurnID: v.PromptID, TranscriptPath: v.Transcript, CWD: v.CWD, Prompt: v.Prompt, ToolName: v.ToolName, ToolInput: v.Input,
 	}}, nil
+}
+
+// DSH supplies typed user messages and execution events through its Cordis plugin.
+func decodeDSHHook(raw []byte) (harnessEvent, error) {
+	var v struct {
+		Session string          `json:"session_id"`
+		Phase   string          `json:"phase"`
+		CWD     string          `json:"cwd"`
+		Source  string          `json:"source"`
+		Prompt  string          `json:"prompt"`
+		Turn    string          `json:"turn_id"`
+		Tool    string          `json:"tool_name"`
+		Call    string          `json:"tool_id"`
+		Input   json.RawMessage `json:"tool_input"`
+	}
+	if json.Unmarshal(raw, &v) != nil || !safeJoinKey(v.Session) || !filepath.IsAbs(v.CWD) {
+		return harnessEvent{}, errors.New("invalid dsh hook")
+	}
+	event := map[string]string{"session-start": "SessionStart", "prompt": "UserPromptSubmit", "tool-start": "PreToolUse", "tool-end": "PostToolUse", "turn-end": "Stop"}[v.Phase]
+	if event == "" || ((v.Phase == "tool-start" || v.Phase == "tool-end") && (v.Tool != "bash" || !safeLabel(v.Call))) {
+		return harnessEvent{}, errors.New("unsupported dsh hook")
+	}
+	return harnessEvent{Harness: "dsh", Phase: v.Phase, SessionID: v.Session, ToolID: v.Call, Context: &approvalContext{StartSource: v.Source, CWD: v.CWD, EventName: event, Prompt: v.Prompt, TurnID: v.Turn, ToolName: v.Tool, ToolInput: v.Input}}, nil
 }
 
 func relayEvent(socket, kind string, event harnessEvent) bool {

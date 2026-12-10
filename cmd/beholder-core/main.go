@@ -93,9 +93,9 @@ func main() {
 		return nil
 	})
 	flag.StringVar(&probeWorker, "probe-worker", "", "exact hook executable for the observation fixture")
-	flag.Func("agy-runtime", "approved agy executable as CDHash=/absolute/path (repeatable)", func(v string) error { agyRuntimes = append(agyRuntimes, v); return nil })
+	flag.Func("agy-runtime", "agy executable eligible for production signing as CDHash=/absolute/path (repeatable)", func(v string) error { agyRuntimes = append(agyRuntimes, v); return nil })
 	flag.StringVar(&agyRoot, "agy-session-root", "", "absolute native agy brain directory")
-	flag.Func("claude-runtime", "approved Claude Code executable as CDHash=/absolute/path (repeatable)", func(v string) error { claudeRuntimes = append(claudeRuntimes, v); return nil })
+	flag.Func("claude-runtime", "Claude Code executable eligible for production signing as CDHash=/absolute/path (repeatable)", func(v string) error { claudeRuntimes = append(claudeRuntimes, v); return nil })
 	flag.StringVar(&claudeRoot, "claude-session-root", "", "absolute Claude projects directory")
 	flag.Parse()
 
