@@ -165,9 +165,12 @@ and the same hook configuration with `--probe-socket`.
 
 For fresh sessions, Core records the exact prompt ID and text from each
 `UserPromptSubmit`. Before admitting a direct request under Bash, it checks
-those receipts in order against user rows in the hook's session transcript
-(up to 1 MiB), then binds the open native call to a live execution under that
-runtime. Gatekeeper can retrieve the submissions, assistant replies, and native
+those receipts in order against user rows in the hook's session transcript,
+then binds the open native call to a live execution under that runtime.
+Core scans up to 64 MiB of JSONL, keeps the links through attachment rows,
+and limits the normalized approval history to 1 MiB. The original file and
+its byte prefix are verified again at request admission and before signing.
+Gatekeeper can retrieve the submissions, assistant replies, and native
 `tool_use` and `tool_result` blocks by exact `tool_use_id`. The pending
 call comes from `PreToolUse` because Claude can write its assistant tool
 record after the command starts.

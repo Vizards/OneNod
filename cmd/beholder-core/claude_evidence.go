@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 )
 
 // Preserve the text received by the harness and its native turn identifier.
@@ -48,16 +49,51 @@ func (s *nativeSession) bindReceiptTool(harness string, c *nativeApprovalContext
 
 type claudeContentBlock struct{ Type, Text string }
 type claudeTranscriptRow struct {
-	Type, SessionID, PromptID string
-	IsMeta, IsSidechain       bool
-	Message                   struct {
+	Type, SessionID, PromptID   string
+	UUID, ParentUUID, Timestamp string
+	IsMeta, IsSidechain         bool
+	Message                     struct {
 		Role    string
 		Content json.RawMessage
 	}
 }
 
-// Claude serializes tool results as user rows too. Only plain human text that
-// exactly matches the sequence of protected submit receipts can ground intent.
+// Project JSONL one record at a time. Large attachment payloads and API
+// snapshots are not conversation history. Keep their chain links because a
+// later message can point to one of them as its parent.
+func readClaudeRows(src io.Reader) ([]byte, error) {
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	scanner := newSessionScanner(src)
+	for scanner.Scan() {
+		var row claudeTranscriptRow
+		if err := json.Unmarshal(scanner.Bytes(), &row); err != nil {
+			return nil, err
+		}
+		if row.IsSidechain {
+			continue
+		}
+		if row.IsMeta || (row.Type != "user" && row.Type != "assistant") {
+			if row.UUID == "" {
+				continue
+			}
+			row.Message.Content = nil
+		}
+		if err := enc.Encode(row); err != nil {
+			return nil, err
+		}
+		if out.Len() > maximumSessionLineSize {
+			return nil, errHistory
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+// Tool results also have the user role. Match prompt text to the protected
+// submit receipts for this session and turn.
 func verifyClaudeTranscript(raw []byte, s *nativeSession, e nativeApprovalContext) (int, error) {
 	bad := errors.New("claude-turn-unverified")
 	next := 0
@@ -117,10 +153,7 @@ func claudeHistory(raw []byte, s *nativeSession) ([]historyRecord, error) {
 	lastMessage := ""
 	ancestors := map[string]string{"": ""}
 	for line := range bytes.Lines(raw) {
-		var v struct {
-			claudeTranscriptRow
-			UUID, ParentUUID, Timestamp string
-		}
+		var v claudeTranscriptRow
 		if json.Unmarshal(line, &v) != nil {
 			return nil, errHistory
 		}
