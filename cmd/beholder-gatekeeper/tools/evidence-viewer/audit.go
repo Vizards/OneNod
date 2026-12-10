@@ -163,6 +163,7 @@ type bundleFacts struct {
 	PayloadDigest             string `json:"payload_digest,omitempty"`
 	OperationTargetSHA256     string `json:"operation_target_sha256,omitempty"`
 	ModelRequestSHA256        string `json:"model_request_sha256,omitempty"`
+	FinalModelRequestSHA256   string `json:"final_model_request_sha256,omitempty"`
 	ModelDecision             string `json:"model_decision,omitempty"`
 	ModelReason               string `json:"model_reason,omitempty"`
 	ComparisonRequestSHA256   string `json:"comparison_request_sha256,omitempty"`
@@ -1317,13 +1318,19 @@ func auditEvidenceWithRecordRoot(root, recordRoot string, output io.Writer) erro
 				summary.Totals["model_human_disagreements"]++
 			}
 		}
-		if inspection.Facts.ModelRequestSHA256 != "" && inspection.Facts.ModelDecision != "" {
-			if requestDecisions[inspection.Facts.ModelRequestSHA256] == nil {
-				requestDecisions[inspection.Facts.ModelRequestSHA256] = map[string]bool{}
-				requestVersions[inspection.Facts.ModelRequestSHA256] = map[string]bool{}
+		digest := inspection.Facts.ModelRequestSHA256
+		if retrievalVersion(inspection.GatekeeperVersion) {
+			// The initial request contains only the target. Compare the input
+			// that includes the evidence actually delivered to the model.
+			digest = inspection.Facts.FinalModelRequestSHA256
+		}
+		if digest != "" && inspection.Facts.ModelDecision != "" {
+			if requestDecisions[digest] == nil {
+				requestDecisions[digest] = map[string]bool{}
+				requestVersions[digest] = map[string]bool{}
 			}
-			requestDecisions[inspection.Facts.ModelRequestSHA256][inspection.Facts.ModelDecision] = true
-			requestVersions[inspection.Facts.ModelRequestSHA256][inspection.GatekeeperVersion] = true
+			requestDecisions[digest][inspection.Facts.ModelDecision] = true
+			requestVersions[digest][inspection.GatekeeperVersion] = true
 		}
 	}
 	decisionRecordsByRequest := map[string]int{}
