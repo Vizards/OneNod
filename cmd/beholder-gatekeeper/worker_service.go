@@ -21,6 +21,8 @@ import (
 const (
 	workerGatekeeperVersion = "beholder-worker-context-v2"
 	workerConfigPath        = "/Library/Application Support/Beholder/config/worker-context.json"
+	// The outer local socket allows five extra seconds for transport and signing.
+	workerResponseGrace = 3 * time.Second
 )
 
 type workerServiceConfiguration struct {
@@ -278,11 +280,32 @@ func (service *gatekeeperService) callWorkerRetrievalModel(content []byte, bundl
 	}
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
+	// A Worker round includes the signed request, its model call and the return
+	// trip. Only an already-dispatched round may use the return-trip allowance.
+	transportCtx, cancelTransport := context.WithDeadline(context.Background(), deadline.Add(workerResponseGrace))
+	defer cancelTransport()
+	setTimeout := func() {
+		result.errorCode = "worker-decision-timeout"
+		result.reason = "The requester did not receive a final Worker decision within the review deadline."
+	}
+	exchange := func(action string, body any) (workerDecisionResponse, error) {
+		if !time.Now().Before(deadline) {
+			setTimeout()
+			return workerDecisionResponse{}, context.DeadlineExceeded
+		}
+		response, err := service.workerStep(transportCtx, evidenceID, action, bundle.workerRequesterID, body)
+		if transportCtx.Err() != nil {
+			setTimeout()
+			return workerDecisionResponse{}, transportCtx.Err()
+		}
+		return response, err
+	}
 	remaining := time.Until(deadline).Milliseconds()
 	if remaining <= 0 {
+		setTimeout()
 		return result
 	}
-	response, err := service.workerStep(ctx, evidenceID, "start", bundle.workerRequesterID, map[string]any{
+	response, err := exchange("start", map[string]any{
 		"input": string(content), "budget_ms": remaining,
 	})
 	if err != nil {
@@ -314,6 +337,12 @@ func (service *gatekeeperService) callWorkerRetrievalModel(content []byte, bundl
 		if response.Phase != "tools" || response.Round != rounds+1 || len(response.Calls) == 0 || len(response.Calls) > maximumRoundToolCalls {
 			return result
 		}
+		result.modelCalled, result.modelRounds = true, response.Round
+		result.responseShape = "worker-tools"
+		if !time.Now().Before(deadline) {
+			setTimeout()
+			return result
+		}
 		outputs := executeRetrievalCalls(ctx, bundle.retrieval.store, response.Calls)
 		items := make([]map[string]string, len(outputs))
 		for index, output := range outputs {
@@ -324,7 +353,7 @@ func (service *gatekeeperService) callWorkerRetrievalModel(content []byte, bundl
 			result.toolCalls++
 			result.toolLatencyMS += output.LatencyMS
 		}
-		response, err = service.workerStep(ctx, evidenceID, "step", bundle.workerRequesterID, map[string]any{
+		response, err = exchange("step", map[string]any{
 			"capability": capability, "round": response.Round, "outputs": items,
 		})
 		if err != nil {

@@ -24,6 +24,9 @@ export function BeholderReviewPage() {
   const status = effectiveStatus(request.data);
   const primaryResult = primary.data?.events.findLast((event) => event.kind === "result");
   const result = asRecord(primaryResult?.value);
+  const modelRecommendation = result?.model_used === true && (
+    result.decision === "allow" ? "Approve" : result.decision === "escalate" ? "Human review" : undefined
+  );
   const reason = request.data.client.beholderDiagnostic || !result
     ? reviewReason(request.data)
     : result.error_code || result.model_used === false
@@ -49,9 +52,6 @@ export function BeholderReviewPage() {
       <div className="rounded-card border border-subtle bg-surface p-5">
         <h2 className="text-sm font-semibold">{status === "pending" ? "Why you are being asked" : "Authorization"}</h2>
         <p className="mt-2 text-sm leading-6 text-secondary">{reason}</p>
-        {typeof result?.reason === "string" ? (
-          <p className="mt-3 whitespace-pre-wrap text-sm leading-6 [overflow-wrap:anywhere]">{result.reason}</p>
-        ) : null}
         {status === "pending" ? (
           <Link
             to="/requests"
@@ -63,6 +63,12 @@ export function BeholderReviewPage() {
         ) : null}
       </div>
 
+      {modelRecommendation && typeof result?.reason === "string" ? (
+        <div className="mt-4 rounded-card border border-subtle bg-surface p-5">
+          <h2 className="text-sm font-semibold">Model recommendation · {modelRecommendation}</h2>
+          <p className="mt-2 whitespace-pre-wrap text-sm leading-6 [overflow-wrap:anywhere]">{result.reason}</p>
+        </div>
+      ) : null}
       <TraceSection
         trace={primary.data}
         loading={primary.isPending}

@@ -72,6 +72,9 @@ These are resource bounds; a limit or invalid provider response retains PWA
 approval. A bare decision without any successful evidence read cannot authorize.
 DSML text and malformed decision JSON are not repaired into API calls or allows.
 The client/Core transport budgets leave room around this primary deadline.
+In Worker mode the Mac allows up to three additional seconds for an in-flight
+response to return. It starts no further evidence reads or model rounds during
+that interval. A missing final response still requires human approval.
 
 `read_request` includes the original requester executable, arguments and redacted
 environment metadata. Turn filters advance on both `task_started` events and
