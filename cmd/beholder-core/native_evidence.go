@@ -125,16 +125,6 @@ func (r agyTranscriptRow) matchesPrompt(prompt string) bool {
 	return r.Source == "USER_EXPLICIT" && r.Status == "DONE" && (r.Content == expected || strings.HasPrefix(r.Content, expected+"\n"))
 }
 
-// Match the native shell command in the latest planner action to the command observed by PreToolUse.
-func agyCommandMatches(row agyTranscriptRow, event nativeApprovalContext) bool {
-	var input struct{ CommandLine string }
-	if len(row.Calls) != 1 || row.Calls[0].Name != event.ToolName || json.Unmarshal(event.ToolInput, &input) != nil || input.CommandLine == "" {
-		return false
-	}
-	var command string
-	return json.Unmarshal(row.Calls[0].Args["CommandLine"], &command) == nil && command == input.CommandLine
-}
-
 func (s *nativeEvidenceStore) readTurn(session *nativeSession, e nativeApprovalContext, uid uint32, prior *nativeFilePrefix, projection *agyProjection) ([]byte, *nativeFilePrefix, int, error) {
 	id := session.id
 	bad := errors.New("turn-unverified")

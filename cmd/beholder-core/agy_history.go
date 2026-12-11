@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 )
 
 // Hook results need not be repeated in the native transcript. Keep their
@@ -108,6 +109,45 @@ func (s *nativeSession) observeAgyCall(event harnessEvent) bool {
 	return true
 }
 
+func (s *nativeSession) matchesAgyCommand(row agyTranscriptRow, event nativeApprovalContext) bool {
+	if len(row.Calls) == 0 {
+		return false
+	}
+	if len(row.Calls) > 1 && (event.Step == nil || *event.Step <= *row.Index || *event.Step-*row.Index > len(row.Calls)) {
+		return false
+	}
+	var input struct{ CommandLine string }
+	if json.Unmarshal(event.ToolInput, &input) != nil || input.CommandLine == "" {
+		return false
+	}
+	matched := false
+	for _, plan := range row.Calls {
+		if plan.Name != event.ToolName {
+			continue
+		}
+		args, err := json.Marshal(plan.Args)
+		if matched || err != nil || !sameArguments(args, event.ToolInput) {
+			return false
+		}
+		matched = true
+	}
+	if !matched || len(row.Calls) == 1 {
+		return matched
+	}
+	// A batch opens a window only after the other execution steps have
+	// completed. Hook step numbers identify receipts regardless of plan order.
+	for i := range row.Calls {
+		step := *row.Index + 1 + i
+		if step != *event.Step {
+			sibling := s.agyCalls[step]
+			if sibling == nil || !sibling.ended || sibling.name == event.ToolName {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // Process one planner group at a time. The planner omits call IDs, so each
 // name and argument pair must also match the hook at the native execution step.
 type agyProjection struct {
@@ -124,6 +164,24 @@ func (p *agyProjection) groupComplete() bool {
 	}
 	return true
 }
+
+// agy can flush a batch's execution rows together. Complete the frozen
+// planner group from consecutive managed receipts when its rows still lag.
+func (p *agyProjection) finish(next int) error {
+	for {
+		if err := p.row(next, agyTranscriptRow{}); err != nil {
+			return err
+		}
+		if p.groupComplete() {
+			return nil
+		}
+		if p.session.agyCalls[next] == nil {
+			return errHistory
+		}
+		next++
+	}
+}
+
 func (p *agyProjection) row(i int, r agyTranscriptRow) error {
 	if r.Type == "USER_INPUT" || r.Type == "PLANNER_RESPONSE" {
 		if !p.groupComplete() {
@@ -141,6 +199,8 @@ func (p *agyProjection) row(i int, r agyTranscriptRow) error {
 	}
 	if r.Type == "PLANNER_RESPONSE" && r.Source == "MODEL" {
 		p.planner = r
+		// Matching receipts consumes names in the projection's own copy.
+		p.planner.Calls = slices.Clone(r.Calls)
 		if r.Content != "" {
 			return p.history.append(historyRecord{Kind: "assistant", Text: r.Content, Time: r.Created}, "")
 		}
@@ -278,7 +338,8 @@ func readAgyTurn(f *os.File, source *nativeFilePrefix, s *nativeSession, e nativ
 		return advance, line, err
 	})
 	latest := -1
-	prompt, command := false, false
+	prompt := false
+	var planner agyTranscriptRow
 	hasPlans := false
 	for scanner.Scan() {
 		var row agyTranscriptRow
@@ -290,10 +351,11 @@ func readAgyTurn(f *os.File, source *nativeFilePrefix, s *nativeSession, e nativ
 		}
 		if row.Type == "USER_INPUT" {
 			source.turnOffset = lineStart
-			latest, prompt, command, hasPlans = i, row.matchesPrompt(e.Prompt), false, false
+			latest, prompt, hasPlans = i, row.matchesPrompt(e.Prompt), false
+			planner = agyTranscriptRow{}
 		}
 		if row.Type == "PLANNER_RESPONSE" && row.Source == "MODEL" {
-			command = agyCommandMatches(row, e)
+			planner = agyTranscriptRow{Index: row.Index, Calls: row.Calls}
 			hasPlans = hasPlans || len(row.Calls) > 0
 		}
 		if projection != nil {
@@ -306,11 +368,11 @@ func readAgyTurn(f *os.File, source *nativeFilePrefix, s *nativeSession, e nativ
 	copy(source.digest[:], digest.Sum(nil))
 	if scanner.Err() != nil || bounded.N != 0 || (prior != nil && prior.digest != source.digest) ||
 		(s.anchor != nil && !bytes.Equal(s.anchor.prefixHash[:], anchorHash.Sum(nil))) ||
-		latest < 0 || !prompt || (e.EventName == "PreToolUse" && !command) || (s.agyFile == nil && hasPlans) {
+		latest < 0 || !prompt || (e.EventName == "PreToolUse" && !s.matchesAgyCommand(planner, e)) || (s.agyFile == nil && hasPlans) {
 		return 0, errHistory
 	}
 	if projection != nil {
-		if err := projection.row(i, agyTranscriptRow{}); err != nil || !projection.groupComplete() || !projection.history.pending || projection.history.lastPrompt != e.Prompt {
+		if err := projection.finish(i); err != nil || !projection.history.pending || projection.history.lastPrompt != e.Prompt {
 			return 0, errHistory
 		}
 	}

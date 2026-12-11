@@ -132,7 +132,10 @@ evidence to Core. Keep its native hook response on stdout.
 Core checks the native user turn and shell command against the session's
 `transcript_full.jsonl`, then binds the direct requester through kernel
 process ancestry. Core matches the planner’s tool name and arguments to each native hook’s
-execution step and call ID. The model can retrieve visible user and
+execution step and call ID. A planner batch may contain one `run_command`
+if the other execution steps have matching, completed hook receipts before
+its command window opens. Multiple planned shell calls or incomplete sibling
+receipts keep the request on the human approval path. The model can retrieve visible user and
 assistant messages, completed tool exchanges and the pending shell call. Signed permits bind the requester and
 the digest of the exact outbound operation. Missing observations, concurrent
 tool ambiguity, a changed transcript prefix, or an ended execution during
