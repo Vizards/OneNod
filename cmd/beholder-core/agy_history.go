@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strings"
 )
 
 // Hook results need not be repeated in the native transcript. Keep their
@@ -283,9 +284,74 @@ func agyObservationStart(f *os.File, size int64) (int64, int, error) {
 	return offset, step, nil
 }
 
+// The native execution step and task identifier corroborate a foreground
+// handoff. A text-only planner reply may follow while the signer still waits.
+type agyBackgroundCheck struct {
+	session          string
+	step             int
+	running, replied bool
+}
+
+func (b *agyBackgroundCheck) acceptsTailRow(i int, row agyTranscriptRow) bool {
+	if row.Type == "USER_INPUT" {
+		return false
+	}
+	if b == nil {
+		return row.Type != "PLANNER_RESPONSE"
+	}
+	if b.running {
+		b.replied = i == b.step+1 && row.Type == "PLANNER_RESPONSE" && row.Source == "MODEL" &&
+			row.Status == "DONE" && len(row.Calls) == 0 && row.Content != ""
+		return b.replied
+	}
+	if i == b.step && row.Type == "GENERIC" && row.Status == "RUNNING" {
+		_, rest, _ := strings.Cut(row.Content, "\n")
+		marker, _, _ := strings.Cut(rest, "\n")
+		b.running = row.Source == "MODEL" && marker == fmt.Sprintf("Tool is running as a background task with task id: %s/task-%d", b.session, i)
+		return b.running
+	}
+	return row.Type != "PLANNER_RESPONSE"
+}
+
+// Recheck only the request already submitted from this command. A handoff
+// closes the admission window for subsequent credential operations.
+func (store *nativeEvidenceStore) recheckAgyCommand(s *nativeSession, id string, tool *nativeTool, generation uint64, callCount int, ancestry []processIdentity, uid uint32) bool {
+	open := s.generation == generation && s.active[id] == tool
+	stopped := s.generation == generation+1 && s.agyStoppedAt == s.generation && !s.activeTurn
+	if (s.generation != generation && !stopped) || tool.event.Step == nil {
+		return false
+	}
+	call := s.agyCalls[*tool.event.Step]
+	if call == nil || call.id != id || call.failed || (!open && !stopped && !call.ended) {
+		return false
+	}
+	background := agyBackgroundCheck{session: s.id, step: *tool.event.Step}
+	_, _, step, err := store.readTurn(s, tool.event, uid, nativeTurnRead{prior: &tool.source, background: &background})
+	if err != nil || step != tool.step {
+		return false
+	}
+	if open && !background.running {
+		return true
+	}
+	if !background.running || (stopped && !background.replied) || len(s.agyCalls) != callCount {
+		return false
+	}
+	// Also check each intervening parent and executable. An orphaned signer
+	// or a replacement process cannot inherit this in-flight authorization.
+	for _, original := range ancestry {
+		current, err := inspectProcess(original.PID)
+		if err != nil || rawProcessRef(current) != rawProcessRef(original) || current.ParentPID != original.ParentPID ||
+			current.UID != original.UID || current.RealUID != original.RealUID || original.Path == "" || current.Path != original.Path {
+			return false
+		}
+	}
+	return true
+}
+
 // Hash exactly the bytes seen by the parser. The bound invocation may gain
 // a terminal row while awaiting the model, but cannot silently change turns.
-func readAgyTurn(f *os.File, source *nativeFilePrefix, s *nativeSession, e nativeApprovalContext, prior *nativeFilePrefix, projection *agyProjection) (int, error) {
+func readAgyTurn(f *os.File, source *nativeFilePrefix, s *nativeSession, e nativeApprovalContext, read nativeTurnRead) (int, error) {
+	prior, projection := read.prior, read.projection
 	start, first := s.agyOffset, s.agyFirst
 	if s.agyFile == nil {
 		var err error
@@ -380,7 +446,7 @@ func readAgyTurn(f *os.File, source *nativeFilePrefix, s *nativeSession, e nativ
 		tail := newSessionScanner(io.NewSectionReader(f, source.size, end-source.size))
 		for tail.Scan() {
 			var r agyTranscriptRow
-			if json.Unmarshal(tail.Bytes(), &r) != nil || r.Index == nil || *r.Index != i || r.Type == "USER_INPUT" || r.Type == "PLANNER_RESPONSE" {
+			if json.Unmarshal(tail.Bytes(), &r) != nil || r.Index == nil || *r.Index != i || !read.background.acceptsTailRow(i, r) {
 				return 0, errHistory
 			}
 			i++
@@ -413,7 +479,7 @@ func (store *nativeEvidenceStore) captureAgyHistory(s *nativeSession, tool *nati
 	}()
 	writer := bufio.NewWriter(f)
 	projection := agyProjection{session: s, history: newHistoryEncoder("agy", id, tool.event, writer)}
-	_, _, step, err := store.readTurn(s, tool.event, uid, &tool.source, &projection)
+	_, _, step, err := store.readTurn(s, tool.event, uid, nativeTurnRead{prior: &tool.source, projection: &projection})
 	if err != nil || step != tool.step {
 		return nativeTranscript{}, errHistory
 	}

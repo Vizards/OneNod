@@ -28,6 +28,7 @@ type nativeSession struct {
 	agyFile        os.FileInfo
 	agyOffset      int64
 	agyFirst       int
+	agyStoppedAt   uint64
 	receipts       *os.File
 	receiptBytes   int64
 	agyCalls       map[int]*agyCallReceipt
@@ -125,7 +126,14 @@ func (r agyTranscriptRow) matchesPrompt(prompt string) bool {
 	return r.Source == "USER_EXPLICIT" && r.Status == "DONE" && (r.Content == expected || strings.HasPrefix(r.Content, expected+"\n"))
 }
 
-func (s *nativeEvidenceStore) readTurn(session *nativeSession, e nativeApprovalContext, uid uint32, prior *nativeFilePrefix, projection *agyProjection) ([]byte, *nativeFilePrefix, int, error) {
+type nativeTurnRead struct {
+	prior      *nativeFilePrefix
+	projection *agyProjection
+	background *agyBackgroundCheck // used only for an already admitted request
+}
+
+func (s *nativeEvidenceStore) readTurn(session *nativeSession, e nativeApprovalContext, uid uint32, read nativeTurnRead) ([]byte, *nativeFilePrefix, int, error) {
+	prior := read.prior
 	id := session.id
 	bad := errors.New("turn-unverified")
 	if !nativeSessionID.MatchString(id) || e.Prompt == "" || len(e.Prompt) > maximumTransientContextSize || !filepath.IsAbs(e.CWD) {
@@ -163,7 +171,7 @@ func (s *nativeEvidenceStore) readTurn(session *nativeSession, e nativeApprovalC
 	}
 	source := &nativeFilePrefix{file: info, size: info.Size()}
 	if s.harness == "agy" {
-		step, err := readAgyTurn(f, source, session, e, prior, projection)
+		step, err := readAgyTurn(f, source, session, e, read)
 		return nil, source, step, err
 	}
 	if prior != nil {
@@ -250,7 +258,7 @@ func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, p
 			}
 			break
 		}
-		_, source, step, err := store.readTurn(s, *c, b.allowedUID, nil, nil)
+		_, source, step, err := store.readTurn(s, *c, b.allowedUID, nativeTurnRead{})
 		digest := sha256.Sum256([]byte(c.Prompt))
 		if err != nil || (s.anchor != nil && (step < s.anchor.step || !os.SameFile(source.file, s.anchor.file) || (step == s.anchor.step && digest != s.anchor.prompt))) {
 			s.generation++
@@ -281,8 +289,11 @@ func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, p
 		s.conflict = true
 		clear(s.active)
 	case "turn-end":
-		s.activeTurn = false
 		s.generation++
+		if store.harness == "agy" && s.activeTurn && c.EventName == "Stop" {
+			s.agyStoppedAt = s.generation
+		}
+		s.activeTurn = false
 		clear(s.active)
 	case "tool-start":
 		if !safeLabel(event.ToolID) || c.ToolName != store.shellTool() || !json.Valid(c.ToolInput) || len(c.ToolInput) > maximumTransientContextSize {
@@ -316,7 +327,7 @@ func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, p
 			s.active[event.ToolID] = &nativeTool{snapshot: snapshot, event: *c, opened: b.now(), step: len(s.prompts) - 1}
 			break
 		}
-		raw, source, step, err := store.readTurn(s, *c, b.allowedUID, nil, nil)
+		raw, source, step, err := store.readTurn(s, *c, b.allowedUID, nativeTurnRead{})
 		defer clear(raw)
 		if err != nil || (store.harness == "agy" && (!s.activeTurn || s.anchor == nil || s.anchor.step != step || s.anchor.prompt != sha256.Sum256([]byte(c.Prompt)) || !os.SameFile(source.file, s.anchor.file))) {
 			return responseWithError(r, store.harness+"-turn-unverified")
@@ -374,7 +385,7 @@ func (b *broker) admitNative(store *nativeEvidenceStore, peer processChain, nonc
 			return responseWithError(r, "agy-history-unavailable")
 		}
 	} else if store.harness == "claude" {
-		raw, _, step, err := store.readTurn(s, tool.event, b.allowedUID, &tool.source, nil)
+		raw, _, step, err := store.readTurn(s, tool.event, b.allowedUID, nativeTurnRead{prior: &tool.source})
 		clear(raw)
 		if err != nil || step != tool.step {
 			return responseWithError(r, "claude-turn-unverified")
@@ -397,7 +408,7 @@ func (b *broker) admitNative(store *nativeEvidenceStore, peer processChain, nonc
 			snapshot.file, snapshot.StreamBytes = f, int64(n)
 		}
 	}
-	generation := s.generation
+	generation, callCount := s.generation, len(s.agyCalls)
 	ref := b.keyedRef("nonce", []byte(nonce))
 	b.expireLocked(b.now())
 	if s.seen[ref] || len(s.seen) >= 4096 {
@@ -423,19 +434,25 @@ func (b *broker) admitNative(store *nativeEvidenceStore, peer processChain, nonc
 	r.decisionContext = &transientDecisionContext{Prompt: []byte(tool.event.Prompt), ToolInput: append(json.RawMessage(nil), tool.event.ToolInput...)}
 	r.decisionCWD = tool.event.CWD
 	r.approvalSource = &approvalSource{snapshot: snapshot, reviewOnly: !verified, stillBound: func() bool {
-		if store.sessions[key] != s || s.conflict || s.generation != generation || s.active[id] != tool ||
+		if store.sessions[key] != s || s.conflict ||
 			!b.processAlive(peer.Nodes[0]) || !b.processAlive(execution) || !b.processAlive(runtime) || b.now().Sub(tool.opened) > 5*time.Minute {
 			return false
 		}
 		if verified && !verifiedNativeRuntime(store.harness, runtime, hash) {
 			return false
 		}
+		if store.harness == "agy" {
+			return store.recheckAgyCommand(s, id, tool, generation, callCount, peer.Nodes[:idx+1], b.allowedUID)
+		}
+		if s.generation != generation || s.active[id] != tool {
+			return false
+		}
 		if store.harness == "dsh" {
 			return true
 		}
-		data, _, n, err := store.readTurn(s, tool.event, b.allowedUID, &tool.source, nil)
+		data, _, step, err := store.readTurn(s, tool.event, b.allowedUID, nativeTurnRead{prior: &tool.source})
 		defer clear(data)
-		return err == nil && n == tool.step
+		return err == nil && step == tool.step
 	}}
 	return r
 }

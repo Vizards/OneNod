@@ -136,6 +136,11 @@ deployment confirmation. Its dogfooding limitations are explicit:
   observation mid-session at a corroborated user turn. Earlier unobserved
   rows are excluded, and the reviewer receives a coverage notice. Core
   checks the observed file prefix again before issuing a permit.
+  If agy moves a command to the background during review, Core can finish
+  the pending request after matching the running task to the same native
+  session and execution step and rechecking the live process ancestry.
+  A normal turn end also requires a final assistant reply with no tool
+  calls. Later operations require their own admission and authorization.
   A shared runtime serving multiple session IDs is ineligible. Native hooks
   and same-user files still have the call-to-spawn limitations above. The
   model can return an incorrect decision or an invalid response. Interactive
