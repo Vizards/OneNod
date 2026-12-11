@@ -55,8 +55,8 @@ func TestDogfoodCodeAndDummyCredentialShapesReachModelAndEvidenceUnchanged(t *te
 		t.Fatalf("content changed or blocked: %+v", result)
 	}
 	service.close()
-	if calls.Load() != 2 {
-		t.Fatalf("expected both variants, got %d", calls.Load())
+	if calls.Load() != 1 {
+		t.Fatalf("expected one decision request, got %d", calls.Load())
 	}
 	bundle := filepath.Join(evidence.root, time.Now().UTC().Format("2006-01"), request.RequestID)
 	for _, name := range []string{evidenceSourceName, evidenceRequestName} {

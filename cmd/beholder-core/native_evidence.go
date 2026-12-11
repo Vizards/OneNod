@@ -1,0 +1,482 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+)
+
+type nativeEvidenceStore struct {
+	harness  string
+	root     *os.Root
+	runtimes map[string]string
+	sessions map[string]*nativeSession
+}
+
+type nativeSession struct {
+	agyPrompts     map[int]agyPromptReceipt
+	agyFile        os.FileInfo
+	agyOffset      int64
+	agyFirst       int
+	agyStoppedAt   uint64
+	receipts       *os.File
+	receiptBytes   int64
+	agyCalls       map[int]*agyCallReceipt
+	prompts        []nativePromptReceipt
+	promptBytes    int
+	transcriptPath string
+	activeTurn     bool
+	runtime        processIdentity
+	id             string
+	conflict       bool
+	seen           map[string]bool
+	active         map[string]*nativeTool
+	anchor         *nativeAnchor
+	generation     uint64
+}
+type nativeAnchor struct {
+	turnOffset int64
+	prefixSize int64
+	prefixHash [sha256.Size]byte
+	step       int
+	prompt     [sha256.Size]byte
+	file       os.FileInfo
+}
+type nativeTool struct {
+	snapshot nativeTranscript
+	source   nativeFilePrefix
+	event    nativeApprovalContext
+	opened   time.Time
+	step     int
+}
+
+// The binding covers the original file bytes, including fields omitted from model evidence.
+type nativeFilePrefix struct {
+	turnOffset int64
+	start      int64
+	first      int
+	file       os.FileInfo
+	size       int64
+	digest     [sha256.Size]byte
+}
+
+func newNativeEvidenceStore(harness, root string, registrations []string) (*nativeEvidenceStore, error) {
+	if (harness != "agy" && harness != "claude") || !filepath.IsAbs(root) {
+		return nil, errors.New("missing native session root or runtime")
+	}
+	runtimes := map[string]string{}
+	for _, v := range registrations {
+		hash, path, ok := strings.Cut(v, "=")
+		digest, err := hex.DecodeString(hash)
+		if !ok || err != nil || len(digest) != 20 || !filepath.IsAbs(path) {
+			return nil, errors.New("invalid native runtime registration")
+		}
+		path, err = filepath.EvalSymlinks(path)
+		if err != nil {
+			return nil, err
+		}
+		if old := runtimes[path]; old != "" && old != strings.ToLower(hash) {
+			return nil, errors.New("conflicting native runtime registration")
+		}
+		runtimes[path] = strings.ToLower(hash)
+	}
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	return &nativeEvidenceStore{harness: harness, root: dir, runtimes: runtimes, sessions: map[string]*nativeSession{}}, nil
+}
+func (s *nativeEvidenceStore) runtimeIndex(peer processChain) int {
+	for i, node := range peer.Nodes {
+		if s.sessions[rawProcessRef(node)] != nil || s.runtimes[node.Path] != "" {
+			return i
+		}
+	}
+	return -1
+}
+
+// Maximum inline native evidence in the local Gatekeeper JSON envelope.
+// A transcript alone cannot open a tool window or nominate its runtime.
+const maxNativeSnapshot = 1024 * 1024
+
+var nativeSessionID = regexp.MustCompile(`^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$`)
+
+type agyTranscriptRow struct {
+	Created                       string `json:"created_at"`
+	Index                         *int   `json:"step_index"`
+	Type, Source, Status, Content string
+	Calls                         []struct {
+		Name string
+		Args map[string]json.RawMessage
+	} `json:"tool_calls"`
+}
+
+func (r agyTranscriptRow) matchesPrompt(prompt string) bool {
+	expected := "<USER_REQUEST>\n" + prompt + "\n</USER_REQUEST>"
+	return r.Source == "USER_EXPLICIT" && r.Status == "DONE" && (r.Content == expected || strings.HasPrefix(r.Content, expected+"\n"))
+}
+
+type nativeTurnRead struct {
+	prior      *nativeFilePrefix
+	projection *agyProjection
+	background *agyBackgroundCheck // used only for an already admitted request
+}
+
+func (s *nativeEvidenceStore) readTurn(session *nativeSession, e nativeApprovalContext, uid uint32, read nativeTurnRead) ([]byte, *nativeFilePrefix, int, error) {
+	prior := read.prior
+	id := session.id
+	bad := errors.New("turn-unverified")
+	if !nativeSessionID.MatchString(id) || e.Prompt == "" || len(e.Prompt) > maximumTransientContextSize || !filepath.IsAbs(e.CWD) {
+		return nil, nil, 0, bad
+	}
+	rel := filepath.Join(id, ".system_generated", "logs", "transcript_full.jsonl")
+	if s.harness == "claude" {
+		rel, _ = filepath.Rel(s.root.Name(), e.TranscriptPath)
+		parts := strings.Split(rel, string(filepath.Separator))
+		if !filepath.IsLocal(rel) || len(parts) != 2 || parts[1] != id+".jsonl" || session.transcriptPath != e.TranscriptPath {
+			return nil, nil, 0, bad
+		}
+	}
+	if filepath.Join(s.root.Name(), rel) != e.TranscriptPath {
+		return nil, nil, 0, bad
+	}
+	// OpenRoot confines resolution. Reject aliased session and log directories too.
+	for parent := rel; parent != "."; parent = filepath.Dir(parent) {
+		info, err := s.root.Lstat(parent)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			return nil, nil, 0, bad
+		}
+	}
+	f, err := s.root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, 0, bad
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || (s.harness == "claude" && info.Size() > maximumRecentEventScanSize) {
+		return nil, nil, 0, bad
+	}
+	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Uid != uid || stat.Nlink != 1 {
+		return nil, nil, 0, bad
+	}
+	source := &nativeFilePrefix{file: info, size: info.Size()}
+	if s.harness == "agy" {
+		step, err := readAgyTurn(f, source, session, e, read)
+		return nil, source, step, err
+	}
+	if prior != nil {
+		if !os.SameFile(info, prior.file) || source.size < prior.size {
+			return nil, nil, 0, bad
+		}
+		source.size = prior.size
+	}
+	// Hash the bound prefix from the same read that supplies the parser.
+	input := &io.LimitedReader{R: f, N: info.Size() + 1}
+	hash := sha256.New()
+	reader := io.MultiReader(io.TeeReader(io.LimitReader(input, source.size), hash), input)
+	raw, err := readClaudeRows(reader)
+	copy(source.digest[:], hash.Sum(nil))
+	if err != nil || input.N != 1 || (prior != nil && prior.digest != source.digest) {
+		clear(raw)
+		return nil, nil, 0, bad
+	}
+	step, err := verifyClaudeTranscript(raw, session, e)
+	if err != nil {
+		clear(raw)
+		return nil, nil, 0, err
+	}
+	return raw, source, step, nil
+}
+
+func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, peer processChain) wireResponse {
+	r := wireResponse{SchemaVersion: protocolSchemaVersion}
+	c := event.Context
+	if c == nil || event.Harness != store.harness || !safeJoinKey(event.SessionID) || len(peer.Nodes) < 2 || !filepath.IsAbs(c.CWD) {
+		return responseWithError(r, store.harness+"-hook-peer-unverified")
+	}
+	worker, run := peer.Nodes[0], peer.Nodes[1]
+	if worker.Path != b.trustedHookPath || worker.UID != b.allowedUID || run.UID != b.allowedUID || run.RealUID != b.allowedUID ||
+		(b.trustMode == "production" && !b.trustedHook.matches(worker.Path)) || !b.processAlive(run) {
+		return responseWithError(r, store.harness+"-hook-peer-unverified")
+	}
+	key := rawProcessRef(run)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, other := range b.nativeStores {
+		if other != store && other.sessions[key] != nil {
+			other.sessions[key].conflict = true
+			return responseWithError(r, "shared-runtime")
+		}
+	}
+	s := store.sessions[key]
+	if s == nil {
+		for k, old := range store.sessions {
+			if !b.processAlive(old.runtime) {
+				old.closeReceipts()
+				delete(store.sessions, k)
+			}
+		}
+		recoverPrompt := store.harness == "agy" && event.Phase == "prompt" && c.EventName == "PreInvocation"
+		if len(store.sessions) >= 256 || (event.Phase != "session-start" && !recoverPrompt) {
+			return responseWithError(r, store.harness+"-session-start-missing")
+		}
+		s = &nativeSession{runtime: run, id: event.SessionID, transcriptPath: c.TranscriptPath, seen: map[string]bool{}, active: map[string]*nativeTool{}}
+		store.sessions[key] = s
+	}
+	if s.id != event.SessionID || (store.harness == "claude" && s.transcriptPath != c.TranscriptPath) {
+		s.conflict = true
+	}
+	if s.conflict {
+		return responseWithError(r, "shared-runtime")
+	}
+	if store.harness == "agy" && (event.Phase == "tool-start" || event.Phase == "tool-end") {
+		if !s.observeAgyCall(event) {
+			s.conflict = true
+			return responseWithError(r, "agy-call-unverified")
+		}
+		if c.ToolName != store.shellTool() {
+			r.Accepted = true
+			return r
+		}
+	}
+	switch event.Phase {
+	case "session-start", "prompt":
+		if store.harness != "agy" {
+			if !s.observeReceiptPrompt(store.harness, event) {
+				s.conflict = true
+				return responseWithError(r, store.harness+"-submission-unverified")
+			}
+			break
+		}
+		_, source, step, err := store.readTurn(s, *c, b.allowedUID, nativeTurnRead{})
+		digest := sha256.Sum256([]byte(c.Prompt))
+		if err != nil || (s.anchor != nil && (step < s.anchor.step || !os.SameFile(source.file, s.anchor.file) || (step == s.anchor.step && digest != s.anchor.prompt))) {
+			s.generation++
+			clear(s.active)
+			s.activeTurn = false
+			if s.agyFile == nil {
+				s.closeReceipts()
+				delete(store.sessions, key)
+			}
+			return responseWithError(r, store.harness+"-turn-unverified")
+		}
+		if s.agyPrompts == nil {
+			s.agyPrompts = map[int]agyPromptReceipt{}
+		}
+		if s.agyFile == nil {
+			s.agyFile, s.agyOffset, s.agyFirst = source.file, source.start, source.first
+		}
+		s.activeTurn = true
+		s.agyPrompts[step] = agyPromptReceipt{length: len(c.Prompt), digest: digest}
+		if s.anchor == nil || step != s.anchor.step {
+			s.generation++
+			clear(s.active)
+			s.anchor = &nativeAnchor{step: step, file: source.file, prompt: digest, prefixHash: source.digest, prefixSize: source.size, turnOffset: source.turnOffset}
+		}
+	case "session-end":
+		s.closeReceipts()
+		s.prompts = nil
+		s.conflict = true
+		clear(s.active)
+	case "turn-end":
+		s.generation++
+		if store.harness == "agy" && s.activeTurn && c.EventName == "Stop" {
+			s.agyStoppedAt = s.generation
+		}
+		s.activeTurn = false
+		clear(s.active)
+	case "tool-start":
+		if !safeLabel(event.ToolID) || c.ToolName != store.shellTool() || !json.Valid(c.ToolInput) || len(c.ToolInput) > maximumTransientContextSize {
+			return responseWithError(r, store.harness+"-tool-unverified")
+		}
+		s.generation++
+		if _, duplicate := s.active[event.ToolID]; duplicate || len(s.active) >= 16 {
+			s.conflict = true
+			return responseWithError(r, store.harness+"-tool-capacity")
+		}
+		// An incomplete overlapping observation must also prevent unique attribution.
+		if len(s.active) > 0 {
+			for id := range s.active {
+				s.active[id] = nil
+			}
+			s.active[event.ToolID] = nil
+			return responseWithError(r, store.harness+"-tool-overlap")
+		}
+		s.active[event.ToolID] = nil
+		if store.harness != "agy" {
+			if code := s.bindReceiptTool(store.harness, c); code != "" {
+				return responseWithError(r, code)
+			}
+		}
+		if store.harness == "dsh" {
+			snapshot, err := dshHistory(s, event.ToolID, *c)
+			if err != nil {
+				return responseWithError(r, "dsh-history-unavailable")
+			}
+			c.History = nil
+			s.active[event.ToolID] = &nativeTool{snapshot: snapshot, event: *c, opened: b.now(), step: len(s.prompts) - 1}
+			break
+		}
+		raw, source, step, err := store.readTurn(s, *c, b.allowedUID, nativeTurnRead{})
+		defer clear(raw)
+		if err != nil || (store.harness == "agy" && (!s.activeTurn || s.anchor == nil || s.anchor.step != step || s.anchor.prompt != sha256.Sum256([]byte(c.Prompt)) || !os.SameFile(source.file, s.anchor.file))) {
+			return responseWithError(r, store.harness+"-turn-unverified")
+		}
+		var snapshot nativeTranscript
+		if store.harness == "claude" {
+			var rows []historyRecord
+			rows, err = claudeHistory(raw, s)
+			if err == nil {
+				snapshot, err = historySnapshot("claude", s.prompts, rows, event.ToolID, *c)
+			}
+		}
+		if err != nil {
+			return responseWithError(r, store.harness+"-history-unavailable")
+		}
+		s.active[event.ToolID] = &nativeTool{snapshot: snapshot, source: *source, event: *c, opened: b.now(), step: step}
+	case "tool-end":
+		delete(s.active, event.ToolID)
+	default:
+		return responseWithError(r, "unsupported-native-event")
+	}
+	r.Accepted = true
+	return r
+}
+
+func (b *broker) admitNative(store *nativeEvidenceStore, peer processChain, nonce string, target operationTarget) wireResponse {
+	r := wireResponse{SchemaVersion: protocolSchemaVersion, Disposition: "escalate"}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	idx := store.runtimeIndex(peer)
+	if idx < 1 {
+		return responseWithError(r, store.harness+"-runtime-unverified")
+	}
+	runtime, execution := peer.Nodes[idx], peer.Nodes[idx-1]
+	hash := store.runtimes[runtime.Path]
+	verified := hash != "" && verifiedNativeRuntime(store.harness, runtime, hash)
+	key := rawProcessRef(runtime)
+	s := store.sessions[key]
+	if s == nil || s.conflict || len(s.active) != 1 {
+		return responseWithError(r, store.harness+"-tool-binding-missing")
+	}
+	var id string
+	var tool *nativeTool
+	for id, tool = range s.active {
+	}
+	born := time.Unix(int64(execution.StartSeconds), int64(execution.StartMicroseconds)*1000)
+	if tool == nil || execution.ParentPID != runtime.PID || born.Before(tool.opened.Truncate(time.Microsecond)) || b.now().Sub(tool.opened) > 5*time.Minute {
+		return responseWithError(r, store.harness+"-execution-unverified")
+	}
+	var snapshot nativeTranscript
+	if store.harness == "agy" {
+		var err error
+		snapshot, err = store.captureAgyHistory(s, tool, id, b.allowedUID)
+		if err != nil {
+			return responseWithError(r, "agy-history-unavailable")
+		}
+	} else if store.harness == "claude" {
+		raw, _, step, err := store.readTurn(s, tool.event, b.allowedUID, nativeTurnRead{prior: &tool.source})
+		clear(raw)
+		if err != nil || step != tool.step {
+			return responseWithError(r, "claude-turn-unverified")
+		}
+	}
+	if store.harness != "agy" {
+		snapshot.Format = tool.snapshot.Format
+		if len(tool.snapshot.Data) <= maxNativeSnapshot {
+			snapshot.Data = bytes.Clone(tool.snapshot.Data)
+		} else {
+			f, err := privateHistoryFile()
+			if err != nil {
+				return responseWithError(r, store.harness+"-history-unavailable")
+			}
+			n, err := f.Write(tool.snapshot.Data)
+			if err != nil {
+				f.Close()
+				return responseWithError(r, store.harness+"-history-unavailable")
+			}
+			snapshot.file, snapshot.StreamBytes = f, int64(n)
+		}
+	}
+	generation, callCount := s.generation, len(s.agyCalls)
+	ref := b.keyedRef("nonce", []byte(nonce))
+	b.expireLocked(b.now())
+	if s.seen[ref] || len(s.seen) >= 4096 {
+		snapshot.close()
+		return responseWithError(r, "request-replay-or-capacity")
+	}
+	s.seen[ref] = true
+	obs := requestObservation{ThreadID: s.id, Nonce: nonce, Surface: target.Surface, Operation: target.Operation, TargetKind: target.TargetKind, ObservedAt: b.now().UTC().Format(time.RFC3339Nano)}
+	envelope := b.baseEnvelope(obs, peer)
+	r.Envelope = &envelope
+	r.Envelope.Collection.Status = "ready"
+	r.Envelope.Collection.ErrorCode = nil
+	r.Envelope.Host = hostEvidence{HookEventName: "PreToolUse", ToolName: tool.event.ToolName, CodeIdentityVerified: verified, CWDRelation: cwdRelation(tool.event.CWD, peer.Nodes[0].CWD)}
+	r.Envelope.Attribution = attributionEvidence{
+		Result: "unique", BindingMethod: "native-harness-process",
+		SessionCandidateCount: 1, SessionMetadataMatched: true, RuntimeBindingCount: 1,
+		ExecutionRootMatched: true, ExecutionRootRequestIndex: idx - 1, RequestNonceFresh: true, ToolRefMatched: true,
+		ThreadRef: b.keyedRef("thread", []byte(s.id)), TurnRef: b.keyedRef("turn", []byte(fmt.Sprintf("%s/%d", s.id, tool.step))), ToolUseRef: b.keyedRef("tool-use", []byte(id)),
+		EvidenceKinds: []string{store.harness + "-reported-user-input", "managed-hook", "pid-start", "request-nonce"},
+	}
+	r.Envelope.Features = buildFeatureManifest(*r.Envelope)
+	r.Accepted = true
+	r.decisionContext = &transientDecisionContext{Prompt: []byte(tool.event.Prompt), ToolInput: append(json.RawMessage(nil), tool.event.ToolInput...)}
+	r.decisionCWD = tool.event.CWD
+	r.approvalSource = &approvalSource{snapshot: snapshot, reviewOnly: !verified, stillBound: func() bool {
+		if store.sessions[key] != s || s.conflict ||
+			!b.processAlive(peer.Nodes[0]) || !b.processAlive(execution) || !b.processAlive(runtime) || b.now().Sub(tool.opened) > 5*time.Minute {
+			return false
+		}
+		if verified && !verifiedNativeRuntime(store.harness, runtime, hash) {
+			return false
+		}
+		if store.harness == "agy" {
+			return store.recheckAgyCommand(s, id, tool, generation, callCount, peer.Nodes[:idx+1], b.allowedUID)
+		}
+		if s.generation != generation || s.active[id] != tool {
+			return false
+		}
+		if store.harness == "dsh" {
+			return true
+		}
+		data, _, step, err := store.readTurn(s, tool.event, b.allowedUID, nativeTurnRead{prior: &tool.source})
+		defer clear(data)
+		return err == nil && step == tool.step
+	}}
+	return r
+}
+
+func (s *nativeEvidenceStore) shellTool() string {
+	if s.harness == "dsh" {
+		return "bash"
+	}
+	if s.harness == "claude" {
+		return "Bash"
+	}
+	return "run_command"
+}
+
+func (b *broker) nativeForPeer(peer processChain) *nativeEvidenceStore {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// Select the nearest observed runtime by kernel identity, including nested harnesses.
+	for _, node := range peer.Nodes {
+		for _, s := range b.nativeStores {
+			if s.sessions[rawProcessRef(node)] != nil || s.runtimes[node.Path] != "" {
+				return s
+			}
+		}
+	}
+	return nil
+}

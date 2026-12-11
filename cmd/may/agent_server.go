@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Vizards/OneNod/cmd/may/internal/beholdercontext"
 	"golang.org/x/crypto/ssh"
 	sshagent "golang.org/x/crypto/ssh/agent"
 )
@@ -232,11 +233,15 @@ func (agent approvalAgent) serveListener(ctx context.Context, listener net.Liste
 func (agent approvalAgent) serveConnection(connection net.Conn) {
 	defer connection.Close()
 	observation := newTransportObservation(agent.deps.transportLog, "ssh-agent", "")
-	observation.setPeer(transportPeerPID(connection))
+	peerPID := transportPeerPID(connection)
+	observation.setPeer(peerPID)
 	identity := observation.begin("application-identity", keychainHelperTimeout)
 	client := unknownLocalClientContext()
 	if agent.resolveClient != nil {
 		client = agent.resolveClient(connection)
+	}
+	if beholdercontext.HasNativeHarnessAncestorFrom(peerPID) {
+		client.sshPeerToken = localSSHPeerToken(connection, peerPID)
 	}
 	result := "unverified"
 	if client.Observation.Identity.Assurance == applicationAssuranceVerified {

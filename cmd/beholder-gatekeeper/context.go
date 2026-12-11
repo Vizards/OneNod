@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/Vizards/OneNod/cmd/beholder-gatekeeper/internal/modelcontract"
 	"io"
 	"net/url"
 	"os"
@@ -18,7 +17,11 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
+
+	"github.com/Vizards/OneNod/cmd/beholder-gatekeeper/internal/modelcontract"
+	"github.com/Vizards/OneNod/cmd/beholder-gatekeeper/internal/retrieval"
 )
 
 const (
@@ -57,7 +60,7 @@ type toolCallPayload struct {
 }
 
 type relatedContext struct {
-	priorHumans          []sourceText
+	priorUserMessages    []sourceText
 	currentPromptOrdinal int
 	priorAgentMessages   []sourceText
 	currentAgentMessages []sourceText
@@ -104,6 +107,69 @@ type transcriptCapture struct {
 	deadline   time.Time
 }
 
+// A native harness snapshot is frozen by Core while verifying the request
+// peer. Never reopen an agy transcript path supplied by a regular user.
+func openDecisionCapture(request localDecisionRequest) (*transcriptCapture, error) {
+	if request.HarnessSnapshot == nil {
+		return openTranscriptCapture(request.TranscriptPath)
+	}
+	if !request.validTranscriptSource() {
+		return nil, errors.New("invalid native snapshot")
+	}
+	if streamed := request.HarnessSnapshot.file; streamed != nil {
+		fd, err := syscall.Dup(int(streamed.Fd()))
+		if err != nil {
+			return nil, err
+		}
+		syscall.CloseOnExec(fd)
+		f := os.NewFile(uintptr(fd), "native-history")
+		info, err := f.Stat()
+		if err != nil || info.Size() != request.HarnessSnapshot.StreamBytes {
+			f.Close()
+			return nil, errors.New("invalid streamed native history")
+		}
+		return &transcriptCapture{file: f, info: info, capturedAt: time.Now().UTC()}, nil
+	}
+	f, err := os.CreateTemp("", "beholder-native-snapshot-")
+	if err != nil {
+		return nil, err
+	}
+	if err = os.Remove(f.Name()); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if _, err = f.Write(request.HarnessSnapshot.Data); err != nil {
+		f.Close()
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return &transcriptCapture{file: f, info: info, path: request.TranscriptPath, capturedAt: time.Now().UTC()}, nil
+}
+
+// Sources are mutually exclusive. Older Gatekeepers reject a native decision
+// because it carries no path they could reopen as a Codex session.
+func (request localDecisionRequest) validTranscriptSource() bool {
+	if request.HarnessSnapshot == nil {
+		return filepath.IsAbs(request.TranscriptPath)
+	}
+	snapshot := request.HarnessSnapshot
+	if snapshot.StreamBytes != 0 {
+		return request.TranscriptPath == "" && snapshot.Format == "native-history-v1" && snapshot.StreamBytes > 0 && len(snapshot.Data) == 0 && snapshot.file != nil
+	}
+	return request.TranscriptPath == "" && (snapshot.Format == "agy-session-jsonl" || retrieval.IsNativeHookSnapshot(snapshot.Format)) && len(snapshot.Data) > 0 && len(snapshot.Data) <= 1024*1024
+}
+
+func (request localDecisionRequest) snapshotSource() string {
+	if request.HarnessSnapshot != nil {
+		return request.HarnessSnapshot.Format
+	}
+	return "codex-session-jsonl"
+}
+
 func openTranscriptCapture(path string) (*transcriptCapture, error) {
 	if !filepath.IsAbs(path) {
 		return nil, errors.New("invalid session path")
@@ -142,13 +208,14 @@ func buildExternalDecisionInputWithEvidence(
 	request localDecisionRequest,
 	targetAliases map[string]string,
 ) (externalDecisionInput, contextMetrics, sourceContextEvidence, error) {
-	return buildExternalDecisionInputWithEvidenceFromCapture(request, targetAliases, nil)
+	return buildCompactInput(request, targetAliases, nil, externalDecisionInputSchemaVersion)
 }
 
-func buildExternalDecisionInputWithEvidenceFromCapture(
+func buildCompactInput(
 	request localDecisionRequest,
 	targetAliases map[string]string,
 	capture *transcriptCapture,
+	version int,
 ) (externalDecisionInput, contextMetrics, sourceContextEvidence, error) {
 	var output externalDecisionInput
 	metrics := contextMetrics{}
@@ -218,10 +285,10 @@ func buildExternalDecisionInputWithEvidenceFromCapture(
 		return output, metrics, source, errors.New(code)
 	}
 	target := externalizeTarget(request.ActualRequest, targetAliases)
-	output.SchemaVersion = externalDecisionInputSchemaVersion
+	output.SchemaVersion = version
 	output.HumanIntent.CurrentPrompt = prompt
 	output.HumanIntent.CurrentPromptOrdinal = related.currentPromptOrdinal
-	output.HumanIntent.PriorMessages = related.priorHumans
+	output.HumanIntent.PriorMessages = related.priorUserMessages
 	output.AgentContext.PriorTaskTrajectory = related.priorAgentMessages
 	output.AgentContext.CurrentExecutionTrajectory = related.currentAgentMessages
 	output.AgentContext.AmbientContext = related.ambientContext
@@ -248,7 +315,7 @@ func buildExternalDecisionInputWithEvidenceFromCapture(
 		return externalDecisionInput{}, metrics, source, errors.New(code)
 	}
 	metrics = contextMetrics{
-		PriorHumanMessages: len(related.priorHumans), PriorAgentMessages: len(related.priorAgentMessages),
+		PriorHumanMessages: len(related.priorUserMessages), PriorAgentMessages: len(related.priorAgentMessages),
 		CurrentAgentMessages: len(related.currentAgentMessages), AmbientContext: len(related.ambientContext),
 		CompletedTools: len(related.completedTools),
 		InputBytes:     len(encoded), OmittedUnsafe: related.omittedUnsafe,
@@ -263,7 +330,7 @@ func buildExternalDecisionInputWithEvidenceFromCapture(
 func validateLocalDecisionEnvelope(request localDecisionRequest) (string, error) {
 	if request.SchemaVersion != gatekeeperWireSchemaVersion ||
 		(request.Mode != "shadow" && request.Mode != "shadow-submit" && request.Mode != "authoritative") ||
-		request.RequestID == "" || request.ToolName == "" || !filepath.IsAbs(request.TranscriptPath) ||
+		request.RequestID == "" || request.ToolName == "" || !request.validTranscriptSource() ||
 		!filepath.IsAbs(request.CWD) || len(request.Prompt) == 0 || len(request.ToolInput) == 0 ||
 		!json.Valid(request.ToolInput) || len(request.Evidence) == 0 || !json.Valid(request.Evidence) ||
 		request.HumanOutcome != nil || !validSHA256(request.CoreBinarySHA256) ||
@@ -435,9 +502,13 @@ func readRelatedContextFromCapture(
 				continue
 			}
 
-			// Human text must remain complete: a missing suffix can reverse consent.
-			if message.Role == "user" && classifyUserMessageProvenance(message, text).humanAuthored && len(text) > maximumRelatedContextBytes {
-				return output, errors.New("human-context-budget-exceeded")
+			var provenance userMessageProvenance
+			if message.Role == "user" {
+				provenance = classifyUserMessageProvenance(message, text)
+				// A missing suffix can reverse the instruction.
+				if provenance.source == modelcontract.UserMessageSource && len(text) > maximumRelatedContextBytes {
+					return output, errors.New("human-context-budget-exceeded")
+				}
 			}
 			trimmed, ok := safeUTF8Text([]byte(text), maximumRelatedTextBytes)
 			if !ok {
@@ -452,14 +523,13 @@ func readRelatedContextFromCapture(
 			switch {
 			case message.Role == "user":
 				relation := relationForBoundary(currentPromptBoundaryFound)
-				provenance := classifyUserMessageProvenance(message, text)
 				entry := sourceText{
 					Source: provenance.source, TrustClass: provenance.trustClass, Ordinal: ordinal,
 					Relation: relation, Text: trimmed,
 				}
-				if provenance.humanAuthored {
-					output.priorHumans = append(output.priorHumans, entry)
-					disposition, reason = "included", "prior-human-message"
+				disposition, reason = "included", provenance.reason
+				if provenance.source == modelcontract.UserMessageSource {
+					output.priorUserMessages = append(output.priorUserMessages, entry)
 				} else {
 					var displaced, superseded int
 					output.ambientContext, displaced, superseded = appendAmbientContext(
@@ -471,7 +541,6 @@ func readRelatedContextFromCapture(
 					if superseded > 0 {
 						displaceCandidateByOrdinal(&output, superseded, "superseded-duplicate-ambient-context")
 					}
-					disposition, reason = "included", provenance.reason
 				}
 			case message.Role == "assistant" && (message.Phase == "commentary" || message.Phase == "final_answer"):
 				relation := relationForBoundary(currentPromptBoundaryFound)
@@ -600,9 +669,9 @@ func readRelatedContextFromCapture(
 	finalizeRelatedContextEvidence(&output, info, ordinal, transcriptWriter, transcriptDigest, rawMetadataByOrdinal, path)
 	output.coverage.Summary = append([]contextCandidateSummary(nil), output.candidateSummary...)
 	output.coverage.BoundaryFound = currentPromptBoundaryFound
-	output.coverage.Selection = "complete-human-history-first; agent-and-ambient-before-historical-tools; context-by-byte-budget; excerpts-identify-omitted-middle-and-source-sha256; no-semantic-filter"
-	if output.priorHumans == nil {
-		output.priorHumans = []sourceText{}
+	output.coverage.Selection = "complete-user-role-history-first; agent-and-ambient-before-historical-tools; context-by-byte-budget; excerpts-identify-omitted-middle-and-source-sha256; no-semantic-filter"
+	if output.priorUserMessages == nil {
+		output.priorUserMessages = []sourceText{}
 	}
 	if output.priorAgentMessages == nil {
 		output.priorAgentMessages = []sourceText{}
@@ -835,22 +904,21 @@ func compactContextCandidates(values []contextCandidate) ([]contextCandidate, []
 }
 
 type userMessageProvenance struct {
-	source        string
-	trustClass    string
-	reason        string
-	humanAuthored bool
+	source     string
+	trustClass string
+	reason     string
 }
 
 func classifyUserMessageProvenance(message messagePayload, text string) userMessageProvenance {
 	kinds := message.InternalMetadata.ContentItemKinds
 	if len(kinds) > 0 {
-		allHuman := true
+		allUserItems := true
 		agents, environment, application := false, false, false
 		for _, kind := range kinds {
 			if strings.HasPrefix(kind, "user.") {
 				continue
 			}
-			allHuman = false
+			allUserItems = false
 			switch kind {
 			case "agents_md.instructions":
 				agents = true
@@ -860,10 +928,10 @@ func classifyUserMessageProvenance(message messagePayload, text string) userMess
 				application = true
 			}
 		}
-		if allHuman {
+		if allUserItems {
 			return userMessageProvenance{
-				source: "human-message", trustClass: "human-authored",
-				reason: "prior-human-message", humanAuthored: true,
+				source: modelcontract.UserMessageSource, trustClass: modelcontract.UserRoleTrustClass,
+				reason: "prior-user-message",
 			}
 		}
 		if len(kinds) == 1 && agents {
@@ -885,34 +953,33 @@ func classifyUserMessageProvenance(message messagePayload, text string) userMess
 			}
 		}
 		return userMessageProvenance{
-			source: "codex-injected-mixed-context", trustClass: "non-human-context",
+			source: "codex-injected-mixed-context", trustClass: "mixed-context",
 			reason: "injected-mixed-context",
 		}
 	}
-	// Older Codex transcripts did not retain typed item provenance. Recognize
-	// only wrapper-shaped records as non-human; ordinary user text that happens
-	// to discuss these marker names remains human-authored.
+	// Old transcripts lack typed items. Keep known context wrappers in ambient
+	// context. Neither item kinds nor wrapper text identify the sender.
 	trimmed := strings.TrimSpace(text)
 	switch {
 	case strings.HasPrefix(trimmed, "# AGENTS.md instructions"):
 		return userMessageProvenance{
-			source: "legacy-codex-injected-agents-md", trustClass: "repository-policy-context",
-			reason: "legacy-injected-repository-policy-context",
+			source: "legacy-agents-md-wrapper", trustClass: "repository-policy-context",
+			reason: "legacy-repository-policy-wrapper",
 		}
 	case strings.HasPrefix(trimmed, "<environment_context>"):
 		return userMessageProvenance{
-			source: "legacy-codex-injected-environment", trustClass: "runtime-environment-context",
-			reason: "legacy-injected-runtime-environment-context",
+			source: "legacy-environment-wrapper", trustClass: "runtime-environment-context",
+			reason: "legacy-runtime-environment-wrapper",
 		}
 	case strings.HasPrefix(trimmed, "<recommended_plugins>"):
 		return userMessageProvenance{
-			source: "legacy-codex-injected-application-context", trustClass: "application-supplied-context",
-			reason: "legacy-injected-application-context",
+			source: "legacy-application-wrapper", trustClass: "application-supplied-context",
+			reason: "legacy-application-wrapper",
 		}
 	default:
 		return userMessageProvenance{
-			source: "human-message", trustClass: "human-authored",
-			reason: "prior-human-message", humanAuthored: true,
+			source: modelcontract.UserMessageSource, trustClass: modelcontract.UserRoleTrustClass,
+			reason: "prior-user-message",
 		}
 	}
 }

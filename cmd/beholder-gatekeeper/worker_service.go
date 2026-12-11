@@ -19,8 +19,10 @@ import (
 )
 
 const (
-	workerGatekeeperVersion = "beholder-worker-context-v1"
+	workerGatekeeperVersion = "beholder-worker-context-v2"
 	workerConfigPath        = "/Library/Application Support/Beholder/config/worker-context.json"
+	// The outer local socket allows five extra seconds for transport and signing.
+	workerResponseGrace = 3 * time.Second
 )
 
 type workerServiceConfiguration struct {
@@ -56,14 +58,12 @@ func runWorkerServe(socketPath, recordPath, evidenceRoot string, aliases map[str
 	config.Retrieval.Enabled = true
 	config.Invocation.TimeoutMS = 30000
 	config.Invocation.MaximumConcurrency = 5
-	config.Comparison.TimeoutMS = 180000
-	config.Comparison.MaximumParallelPairs = 2
 	config.Provider.Name = "Beholder Worker"
 	service := &gatekeeperService{
 		config: config, configSHA256: workerConfigSHA256,
 		targetAliases: aliases, records: records, evidence: evidence,
 		semaphore: make(chan struct{}, 5), waitingSlots: make(chan struct{}, 5),
-		comparisonSemaphore: make(chan struct{}, 2), binarySHA256: binarySHA,
+		binarySHA256: binarySHA,
 		policySHA256: gatekeeperPolicySHA256(), buildInput: buildRetrievalDecisionInput,
 		workerMayPath: workerConfig.MayPath, workerMaySHA256: workerConfig.MaySHA256,
 		workerMayHome: workerConfig.UserHome, workerGatewayOrigin: workerConfig.GatewayOrigin,
@@ -234,7 +234,7 @@ type workerDecisionResponse struct {
 	} `json:"result"`
 }
 
-func (service *gatekeeperService) callWorkerRetrievalModel(content []byte, bundle *evidenceBundle, evidenceID string, variant modelCallVariant, deadlines ...time.Time) (result modelCallResult) {
+func (service *gatekeeperService) callWorkerRetrievalModel(content []byte, bundle *evidenceBundle, evidenceID string, deadlines ...time.Time) (result modelCallResult) {
 	started := time.Now()
 	result = failedModelCallResult("worker-decision-unavailable", 0)
 	result.modelTransport = "worker"
@@ -248,13 +248,13 @@ func (service *gatekeeperService) callWorkerRetrievalModel(content []byte, bundl
 		// remains correlatable without claiming a local raw response exists.
 		request := modelRequestEvidence{
 			SchemaVersion: 1, RecordType: "beholder_model_request", EvidenceID: evidenceID,
-			Variant: variant.name, Method: "POST", Endpoint: "beholder-worker",
+			Variant: primaryVariantName, Method: "POST", Endpoint: "beholder-worker",
 			ContentType: "application/json", StartedAt: started.UTC(), RequestSent: result.modelCalled,
 		}
 		if !result.modelCalled && result.errorCode != "" {
 			request.BuildError = stringPointer(result.errorCode)
 		}
-		if err := bundle.writeModelRequestVariant(variant.requestFile, request); err != nil {
+		if err := bundle.writeModelRequestVariant(evidenceRequestName, request); err != nil {
 			result.decision, result.modelUsed = "escalate", false
 			result.errorCode = "evidence-model-request-write-failed"
 			result.reason = localFailureReason(result.errorCode)
@@ -263,7 +263,7 @@ func (service *gatekeeperService) callWorkerRetrievalModel(content []byte, bundl
 		response.Reason = "Decision recorded by the Beholder Worker."
 		response.ScopeResolution = ""
 		response.EvidenceRefs = nil
-		if err := service.finishEvidenceBundleVariant(bundle, response, nil, 0, optionalString(result.errorCode), false, variant); err != nil {
+		if err := service.finishEvidenceBundle(bundle, response, nil, 0, optionalString(result.errorCode), false); err != nil {
 			result.decision, result.modelUsed = "escalate", false
 			result.errorCode = "evidence-model-response-write-failed"
 			result.reason = localFailureReason(result.errorCode)
@@ -272,11 +272,7 @@ func (service *gatekeeperService) callWorkerRetrievalModel(content []byte, bundl
 	if bundle == nil || bundle.retrieval == nil || !safeWorkerDeviceID(bundle.workerRequesterID) {
 		return result
 	}
-	workerVariant, budget := "primary", 30*time.Second
-	if variant.name == comparisonVariantName {
-		workerVariant, budget = "comparison", 180*time.Second
-	}
-	deadline := started.Add(budget)
+	deadline := started.Add(time.Duration(service.config.Invocation.TimeoutMS) * time.Millisecond)
 	for _, candidate := range deadlines {
 		if !candidate.IsZero() && candidate.Before(deadline) {
 			deadline = candidate
@@ -284,11 +280,32 @@ func (service *gatekeeperService) callWorkerRetrievalModel(content []byte, bundl
 	}
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
+	// A Worker round includes the signed request, its model call and the return
+	// trip. Only an already-dispatched round may use the return-trip allowance.
+	transportCtx, cancelTransport := context.WithDeadline(context.Background(), deadline.Add(workerResponseGrace))
+	defer cancelTransport()
+	setTimeout := func() {
+		result.errorCode = "worker-decision-timeout"
+		result.reason = "The requester did not receive a final Worker decision within the review deadline."
+	}
+	exchange := func(action string, body any) (workerDecisionResponse, error) {
+		if !time.Now().Before(deadline) {
+			setTimeout()
+			return workerDecisionResponse{}, context.DeadlineExceeded
+		}
+		response, err := service.workerStep(transportCtx, evidenceID, action, bundle.workerRequesterID, body)
+		if transportCtx.Err() != nil {
+			setTimeout()
+			return workerDecisionResponse{}, transportCtx.Err()
+		}
+		return response, err
+	}
 	remaining := time.Until(deadline).Milliseconds()
 	if remaining <= 0 {
+		setTimeout()
 		return result
 	}
-	response, err := service.workerStep(ctx, evidenceID, workerVariant, "start", bundle.workerRequesterID, map[string]any{
+	response, err := exchange("start", map[string]any{
 		"input": string(content), "budget_ms": remaining,
 	})
 	if err != nil {
@@ -320,6 +337,12 @@ func (service *gatekeeperService) callWorkerRetrievalModel(content []byte, bundl
 		if response.Phase != "tools" || response.Round != rounds+1 || len(response.Calls) == 0 || len(response.Calls) > maximumRoundToolCalls {
 			return result
 		}
+		result.modelCalled, result.modelRounds = true, response.Round
+		result.responseShape = "worker-tools"
+		if !time.Now().Before(deadline) {
+			setTimeout()
+			return result
+		}
 		outputs := executeRetrievalCalls(ctx, bundle.retrieval.store, response.Calls)
 		items := make([]map[string]string, len(outputs))
 		for index, output := range outputs {
@@ -330,7 +353,7 @@ func (service *gatekeeperService) callWorkerRetrievalModel(content []byte, bundl
 			result.toolCalls++
 			result.toolLatencyMS += output.LatencyMS
 		}
-		response, err = service.workerStep(ctx, evidenceID, workerVariant, "step", bundle.workerRequesterID, map[string]any{
+		response, err = exchange("step", map[string]any{
 			"capability": capability, "round": response.Round, "outputs": items,
 		})
 		if err != nil {
@@ -340,13 +363,13 @@ func (service *gatekeeperService) callWorkerRetrievalModel(content []byte, bundl
 	return result
 }
 
-func (service *gatekeeperService) workerStep(ctx context.Context, evidenceID, variant, action, deviceID string, body any) (workerDecisionResponse, error) {
+func (service *gatekeeperService) workerStep(ctx context.Context, evidenceID, action, deviceID string, body any) (workerDecisionResponse, error) {
 	var response workerDecisionResponse
 	if err := verifyWorkerMay(service.workerMayPath, service.workerMaySHA256); err != nil {
 		return response, err
 	}
 	input, err := json.Marshal(map[string]any{
-		"evidence_id": evidenceID, "variant": variant, "action": action, "body": body,
+		"evidence_id": evidenceID, "variant": "primary", "action": action, "body": body,
 	})
 	if err != nil || len(input) > 16*1024*1024 {
 		clear(input)

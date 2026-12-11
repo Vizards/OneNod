@@ -29,6 +29,7 @@ type shadowGatekeeperClient struct {
 }
 
 type gatekeeperLocalRequest struct {
+	HarnessSnapshot   *nativeTranscript     `json:"native_transcript,omitempty"`
 	SchemaVersion     int                   `json:"schema_version"`
 	RequestID         string                `json:"request_id"`
 	Mode              string                `json:"mode"`
@@ -276,6 +277,14 @@ func (client *shadowGatekeeperClient) exchangeWithin(
 	if err := json.NewEncoder(connection).Encode(*request); err != nil {
 		return gatekeeperLocalResponse{}, err
 	}
+	if snapshot := request.HarnessSnapshot; snapshot != nil && snapshot.StreamBytes > 0 {
+		if snapshot.file == nil {
+			return gatekeeperLocalResponse{}, errors.New("missing native history")
+		}
+		if n, err := io.Copy(connection, io.NewSectionReader(snapshot.file, 0, snapshot.StreamBytes)); err != nil || n != snapshot.StreamBytes {
+			return gatekeeperLocalResponse{}, errors.New("native history transfer failed")
+		}
+	}
 	expectedRequestID := request.RequestID
 	var response gatekeeperLocalResponse
 	if json.NewDecoder(io.LimitReader(connection, maximumWireSize+1)).Decode(&response) != nil ||
@@ -364,7 +373,7 @@ func (broker *broker) runShadowGatekeeperWithEvidence(
 		Prompt:         append([]byte(nil), response.decisionContext.Prompt...),
 		ToolName:       response.Envelope.Host.ToolName,
 		ToolInput:      append(json.RawMessage(nil), response.decisionContext.ToolInput...),
-		TranscriptPath: response.decisionTranscriptPath, CWD: response.decisionCWD,
+		TranscriptPath: response.decisionTranscriptPath, CWD: response.decisionCWD, HarnessSnapshot: response.sourceSnapshot(),
 		Evidence:      evidence,
 		ActualRequest: localGatekeeperTarget(target),
 	})
@@ -434,6 +443,8 @@ func (broker *broker) runGatekeeperWithEvidence(
 		response.clearTransient()
 		return "escalate", "", nil
 	}
+	source := response.approvalSource
+	productionEligible := source == nil || !source.reviewOnly
 	decision, err := broker.gatekeeper.decide(gatekeeperLocalRequest{
 		SchemaVersion: gatekeeperWireSchemaVersion, RequestID: requestID, Mode: "authoritative",
 		RequesterDeviceID: requesterDeviceID,
@@ -441,14 +452,15 @@ func (broker *broker) runGatekeeperWithEvidence(
 		ToolName:          response.Envelope.Host.ToolName,
 		ToolInput:         append(json.RawMessage(nil), response.decisionContext.ToolInput...),
 		TranscriptPath:    response.decisionTranscriptPath, CWD: response.decisionCWD,
-		Evidence: evidence, ActualRequest: localGatekeeperTarget(target),
+		HarnessSnapshot: response.sourceSnapshot(),
+		Evidence:        evidence, ActualRequest: localGatekeeperTarget(target),
 	})
 	clear(evidence)
 	response.clearTransient()
 	if err != nil {
 		response.Envelope.Gatekeeper = gatekeeperEvidence{
 			Disposition: "escalate", ErrorCode: stringPointer("gatekeeper-unavailable"),
-			Executed: false, ProductionAuthoritative: true, ModelUsed: false,
+			Executed: false, ProductionAuthoritative: productionEligible, ModelUsed: false,
 		}
 		return "escalate", "", nil
 	}
@@ -456,7 +468,7 @@ func (broker *broker) runGatekeeperWithEvidence(
 	response.ModelCalled = &called
 	response.Envelope.Gatekeeper = gatekeeperEvidence{
 		Disposition: decision.Decision, ErrorCode: decision.ErrorCode,
-		Executed: decision.ModelCalled, ProductionAuthoritative: true, ModelUsed: decision.ModelUsed,
+		Executed: decision.ModelCalled, ProductionAuthoritative: productionEligible, ModelUsed: decision.ModelUsed,
 	}
 	if decision.Decision != "allow" {
 		return "escalate", decision.EvidenceID, nil
@@ -468,9 +480,19 @@ func (broker *broker) runGatekeeperWithEvidence(
 	broker.expireLocked(broker.now().UTC())
 	liveRef := broker.claimRefByTool[response.contextToolUseRef]
 	live := broker.claimsByToolRef[liveRef]
-	if live == nil || live.contextTurnRef != response.contextTurnRef || live.conflictCode != "" || live.executionRootRef == "" {
+	valid := live != nil && live.contextTurnRef == response.contextTurnRef && live.conflictCode == "" && live.executionRootRef != ""
+	if source != nil {
+		valid = source.stillBound()
+	}
+	if !valid {
 		response.Envelope.Gatekeeper.Disposition = "escalate"
 		response.Envelope.Gatekeeper.ErrorCode = stringPointer("execution-context-ended")
+		return "escalate", decision.EvidenceID, nil
+	}
+	// The public fixture service cannot load an authority. Only isolated test
+	// authorities exercise the allow path for self-reported runtimes.
+	if !productionEligible && broker.trustMode != "fixture" {
+		response.Envelope.Gatekeeper.ErrorCode = stringPointer("reported-intent-needs-confirmation")
 		return "escalate", decision.EvidenceID, nil
 	}
 	authorization, err := broker.authority.authorize(
@@ -547,6 +569,10 @@ func localGatekeeperTarget(target operationTarget) gatekeeperLocalTarget {
 func clearGatekeeperLocalRequest(request *gatekeeperLocalRequest) {
 	if request == nil {
 		return
+	}
+	if request.HarnessSnapshot != nil {
+		clear(request.HarnessSnapshot.Data)
+		request.HarnessSnapshot = nil
 	}
 	clear(request.Prompt)
 	request.Prompt = nil

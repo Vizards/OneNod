@@ -98,9 +98,6 @@ func serveGatekeeper(
 
 func handleGatekeeperConnection(connection *net.UnixConn, service *gatekeeperService) {
 	localDeadline := time.Duration(service.config.Invocation.TimeoutMS)*time.Millisecond + 5*time.Second
-	if comparisonDeadline := time.Duration(service.config.Comparison.TimeoutMS)*time.Millisecond + 5*time.Second; comparisonDeadline > localDeadline {
-		localDeadline = comparisonDeadline
-	}
 	_ = connection.SetDeadline(time.Now().Add(localDeadline))
 	decoder := json.NewDecoder(io.LimitReader(connection, maximumLocalWireSize+1))
 	var request localDecisionRequest
@@ -112,6 +109,31 @@ func handleGatekeeperConnection(connection *net.UnixConn, service *gatekeeperSer
 		})
 		clearLocalDecisionRequest(&request)
 		return
+	}
+	if snap := request.HarnessSnapshot; snap != nil && snap.StreamBytes != 0 {
+		if snap.Format != "native-history-v1" || snap.StreamBytes < 1 || len(snap.Data) != 0 || request.TranscriptPath != "" ||
+			(request.Mode != "authoritative" && request.Mode != "shadow-submit") {
+			return
+		}
+		// The JSON envelope and its terminating newline precede the projection.
+		// Preserve any history already buffered by the JSON decoder.
+		body := io.MultiReader(decoder.Buffered(), connection)
+		var newline [1]byte
+		if _, err := io.ReadFull(body, newline[:]); err != nil || newline[0] != '\n' {
+			return
+		}
+		f, err := os.CreateTemp("", "beholder-native-stream-")
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		if os.Remove(f.Name()) != nil {
+			return
+		}
+		if _, err := io.CopyN(f, body, snap.StreamBytes); err != nil {
+			return
+		}
+		snap.file = f
 	}
 	response := service.decide(request)
 	_ = json.NewEncoder(connection).Encode(response)

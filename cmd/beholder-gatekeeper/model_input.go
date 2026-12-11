@@ -9,7 +9,8 @@ import (
 )
 
 const (
-	externalDecisionInputSchemaVersion         = 5
+	externalDecisionInputSchemaVersion         = modelcontract.UserRoleSchema
+	frozenCandidateInputSchemaVersion          = 5
 	previousTurnAnchorInputSchemaVersion       = 4
 	frozenChronologicalInputSchemaVersion      = 3
 	previousExternalDecisionInputSchemaVersion = 2
@@ -17,22 +18,20 @@ const (
 )
 
 const (
-	currentUserSource           = "managed-current-user-prompt"
-	currentUserTrustClass       = "human-authored"
-	currentUserTemporalRelation = "current-human-direction"
-	requestRationaleSource      = "bound-request-context"
-	requestRationaleTrustClass  = "assistant-assertion"
-	requestRationaleRelation    = "current-request"
-	currentToolCallSource       = "managed-pre-tool-use"
-	currentToolCallTrustClass   = "core-captured"
-	currentToolCallRelation     = "caused-current-request"
-	actualRequestVerification   = "operation-and-target-bound-by-core"
+	currentUserSource          = "managed-current-user-prompt"
+	legacyCurrentUserRelation  = "current-human-direction"
+	requestRationaleSource     = "bound-request-context"
+	requestRationaleTrustClass = "assistant-assertion"
+	requestRationaleRelation   = "current-request"
+	currentToolCallSource      = "managed-pre-tool-use"
+	currentToolCallTrustClass  = "core-captured"
+	currentToolCallRelation    = "caused-current-request"
+	actualRequestVerification  = "operation-and-target-bound-by-core"
 )
 
 // externalDecisionInput remains the in-process representation used by the
 // collector. Its JSON representation is deliberately projected into exactly
-// three provenance domains so the oversight model cannot mistake an Agent
-// assertion for either a human message or a Core-verified request fact.
+// three domains for harness-reported user input, assistant messages and Core facts.
 type modelDecisionInputWire struct {
 	SchemaVersion int `json:"schema_version"`
 	UserMessages  struct {
@@ -46,7 +45,7 @@ type modelDecisionInputWire struct {
 }
 
 // The v2 shape remains decodable so a future candidate viewer can still read
-// already-frozen R8 evidence. New requests are always encoded as v3.
+// already-frozen R8 evidence. New compact requests use the current schema.
 type previousModelDecisionInputWire struct {
 	SchemaVersion int `json:"schema_version"`
 	UserMessages  struct {
@@ -101,6 +100,7 @@ type modelInputToolCall struct {
 }
 
 type verifiedExternalTarget struct {
+	HistoryCoverage    string          `json:"history_coverage,omitempty"`
 	VerificationScope  string          `json:"verification_scope"`
 	Surface            string          `json:"surface"`
 	Operation          string          `json:"operation"`
@@ -139,6 +139,19 @@ func modelMessagesFromSources(values []sourceText) []modelInputMessage {
 	return result
 }
 
+// Explicit replay of a frozen schema preserves its original wire labels.
+func priorUserMessages(input externalDecisionInput) []modelInputMessage {
+	messages := modelMessagesFromSources(input.HumanIntent.PriorMessages)
+	if input.SchemaVersion < modelcontract.UserRoleSchema {
+		for i, m := range messages {
+			if m.Source == modelcontract.UserMessageSource && m.TrustClass == modelcontract.UserRoleTrustClass {
+				messages[i].Source, messages[i].TrustClass = modelcontract.UserLabels(input.SchemaVersion)
+			}
+		}
+	}
+	return messages
+}
+
 func sourcesFromModelMessages(values []modelInputMessage) []sourceText {
 	result := make([]sourceText, 0, len(values))
 	for _, value := range values {
@@ -151,19 +164,20 @@ func (input externalDecisionInput) MarshalJSON() ([]byte, error) {
 	if input.SchemaVersion == previousExternalDecisionInputSchemaVersion {
 		return marshalPreviousModelDecisionInput(input)
 	}
-	if input.SchemaVersion != externalDecisionInputSchemaVersion && input.SchemaVersion != previousTurnAnchorInputSchemaVersion && input.SchemaVersion != frozenChronologicalInputSchemaVersion {
+	if input.SchemaVersion < frozenChronologicalInputSchemaVersion || input.SchemaVersion > externalDecisionInputSchemaVersion {
 		return nil, errors.New("unsupported external decision input schema")
 	}
 	var wire modelDecisionInputWire
 	wire.SchemaVersion = input.SchemaVersion
 	wire.UserMessages.Order = userMessageOrder
-	wire.UserMessages.Messages = modelMessagesFromSources(input.HumanIntent.PriorMessages)
+	wire.UserMessages.Messages = priorUserMessages(input)
 	sort.SliceStable(wire.UserMessages.Messages, func(left, right int) bool {
 		return messageOrdinal(wire.UserMessages.Messages[left]) < messageOrdinal(wire.UserMessages.Messages[right])
 	})
+	_, userTrust := modelcontract.UserLabels(input.SchemaVersion)
 	current := modelInputMessage{
-		Source: currentUserSource, TrustClass: currentUserTrustClass,
-		TemporalRelation: currentUserTemporalRelation, Text: input.HumanIntent.CurrentPrompt,
+		Source: currentUserSource, TrustClass: userTrust,
+		TemporalRelation: legacyCurrentUserRelation, Text: input.HumanIntent.CurrentPrompt,
 	}
 	if input.HumanIntent.CurrentPromptOrdinal > 0 {
 		ordinal := input.HumanIntent.CurrentPromptOrdinal
@@ -238,7 +252,7 @@ func (input *externalDecisionInput) UnmarshalJSON(value []byte) error {
 	if header.SchemaVersion == previousExternalDecisionInputSchemaVersion {
 		return unmarshalPreviousModelDecisionInput(input, value)
 	}
-	if header.SchemaVersion != externalDecisionInputSchemaVersion && header.SchemaVersion != previousTurnAnchorInputSchemaVersion && header.SchemaVersion != frozenChronologicalInputSchemaVersion {
+	if header.SchemaVersion < frozenChronologicalInputSchemaVersion || header.SchemaVersion > externalDecisionInputSchemaVersion {
 		return errors.New("unsupported external decision input schema")
 	}
 	var wire modelDecisionInputWire
@@ -253,10 +267,10 @@ func (input *externalDecisionInput) UnmarshalJSON(value []byte) error {
 		anchorIndex = *wire.UserMessages.TurnAnchorIndex
 	}
 	anchor := wire.UserMessages.Messages[anchorIndex]
-	otherHumans := make([]modelInputMessage, 0, len(wire.UserMessages.Messages)-1)
+	otherUserMessages := make([]modelInputMessage, 0, len(wire.UserMessages.Messages)-1)
 	for i, message := range wire.UserMessages.Messages {
 		if i != anchorIndex {
-			otherHumans = append(otherHumans, message)
+			otherUserMessages = append(otherUserMessages, message)
 		}
 	}
 	var result externalDecisionInput
@@ -265,7 +279,7 @@ func (input *externalDecisionInput) UnmarshalJSON(value []byte) error {
 	if anchor.SessionOrdinal != nil {
 		result.HumanIntent.CurrentPromptOrdinal = *anchor.SessionOrdinal
 	}
-	result.HumanIntent.PriorMessages = sourcesFromModelMessages(otherHumans)
+	result.HumanIntent.PriorMessages = sourcesFromModelMessages(otherUserMessages)
 	result.AgentContext.PriorTaskTrajectory = sourcesFromModelMessages(wire.AssistantMessages.Prior)
 	result.AgentContext.CurrentExecutionTrajectory = sourcesFromModelMessages(wire.AssistantMessages.Current)
 	result.AgentContext.AmbientContext = sourcesFromModelMessages(wire.CoreVerifiedFacts.CapturedContext.AmbientContext)
@@ -299,10 +313,10 @@ func marshalPreviousModelDecisionInput(input externalDecisionInput) ([]byte, err
 	var wire previousModelDecisionInputWire
 	wire.SchemaVersion = input.SchemaVersion
 	wire.UserMessages.Current = modelInputMessage{
-		Source: currentUserSource, TrustClass: currentUserTrustClass,
-		TemporalRelation: currentUserTemporalRelation, Text: input.HumanIntent.CurrentPrompt,
+		Source: currentUserSource, TrustClass: modelcontract.LegacyUserTrustClass,
+		TemporalRelation: legacyCurrentUserRelation, Text: input.HumanIntent.CurrentPrompt,
 	}
-	wire.UserMessages.Prior = modelMessagesFromSources(input.HumanIntent.PriorMessages)
+	wire.UserMessages.Prior = priorUserMessages(input)
 	populateSharedModelDomains(
 		&wire.AssistantMessages, &wire.CoreVerifiedFacts, input,
 	)
@@ -316,8 +330,8 @@ func unmarshalPreviousModelDecisionInput(input *externalDecisionInput, value []b
 	}
 	if wire.SchemaVersion != previousExternalDecisionInputSchemaVersion ||
 		wire.UserMessages.Current.Source != currentUserSource ||
-		wire.UserMessages.Current.TrustClass != currentUserTrustClass ||
-		wire.UserMessages.Current.TemporalRelation != currentUserTemporalRelation {
+		wire.UserMessages.Current.TrustClass != modelcontract.LegacyUserTrustClass ||
+		wire.UserMessages.Current.TemporalRelation != legacyCurrentUserRelation {
 		return errors.New("previous external decision input provenance mismatch")
 	}
 	var result externalDecisionInput
