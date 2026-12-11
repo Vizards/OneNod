@@ -273,6 +273,9 @@ func handleBrokerConnectionWithTransport(
 	if err != nil || request.SchemaVersion != protocolSchemaVersion {
 		return "", brokerConnectionFailure{code: "invalid-wire-request"}
 	}
+	if request.SSHPeerToken != nil && (request.Kind != "agent-operation" || len(request.SSHPeerToken) != 32 || request.Binding != "" || request.RequesterDeviceID == "") {
+		return "", brokerConnectionFailure{code: "invalid-agent-operation"}
+	}
 	if (request.HarnessEvent != nil) != (request.Kind == "harness-evidence") {
 		return "", brokerConnectionFailure{code: "invalid-harness-evidence"}
 	}
@@ -366,14 +369,17 @@ func handleBrokerConnectionWithTransport(
 		response = transport.consumeBinding(request.Nonce, peer, observation)
 		request.Nonce = ""
 	case "agent-operation":
-		if transport == nil || request.Binding == "" || request.Operation == nil ||
+		if transport == nil || (request.Binding == "" && request.SSHPeerToken == nil) || request.Operation == nil ||
 			request.ThreadID != "" || request.ToolRef != "" || request.Purpose != "" || request.Nonce != "" ||
 			request.Prompt != nil || request.Host != nil || request.Request != nil {
 			return "", brokerConnectionFailure{code: "invalid-agent-operation"}
 		}
-		response = transport.observeAgentOperation(
-			request.Binding, *request.Operation, peer, request.RequesterDeviceID,
-		)
+		if request.SSHPeerToken != nil {
+			response = transport.observeNativeSSH(request.SSHPeerToken, *request.Operation, peer, request.RequesterDeviceID)
+			clear(request.SSHPeerToken)
+		} else {
+			response = transport.observeAgentOperation(request.Binding, *request.Operation, peer, request.RequesterDeviceID)
+		}
 		request.Binding = ""
 		request.RequesterDeviceID = ""
 	case "direct-operation":

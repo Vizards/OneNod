@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"reflect"
 )
 
@@ -53,83 +54,106 @@ func dshHistory(s *nativeSession, id string, c nativeApprovalContext) (nativeTra
 
 func historySnapshot(harness string, prompts []nativePromptReceipt, rows []historyRecord, id string, c nativeApprovalContext) (nativeTranscript, error) {
 	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	write := func(kind, at string, payload map[string]any) error {
-		row := map[string]any{"type": kind, "payload": payload}
-		if at != "" {
-			row["timestamp"] = at
-		}
-		if err := enc.Encode(row); err != nil {
-			return err
-		}
-		if buf.Len() > maxNativeSnapshot {
-			return errHistory
-		}
-		return nil
+	limit := maxNativeSnapshot
+	if harness == "claude" {
+		// Match the bound on the visible Claude projection. Larger-than-inline
+		// snapshots use the same private transport as agy at admission.
+		limit = maximumSessionLineSize
 	}
-	calls := map[string]bool{}
+	h := newHistoryEncoder(harness, id, c, &buf)
 	users := 0
-	turn := ""
-	lastPrompt := ""
-	pending := false
 	for _, r := range rows {
-		p := map[string]any{"source": harness + "." + r.Kind}
-		switch r.Kind {
-		case "user", "assistant":
-			if r.Text == "" {
+		turn := ""
+		if r.Kind == "user" {
+			if users >= len(prompts) || r.Text != prompts[users].Text {
 				return nativeTranscript{}, errHistory
 			}
-			content := "output_text"
-			if r.Kind == "user" {
-				if pending || users >= len(prompts) || r.Text != prompts[users].Text {
-					return nativeTranscript{}, errHistory
-				}
-				turn = prompts[users].ID
-				users++
-				lastPrompt = r.Text
-				content = "input_text"
-				if err := write("turn_context", r.Time, map[string]any{"turn_id": turn}); err != nil {
-					return nativeTranscript{}, err
-				}
-			}
-			p["type"], p["role"], p["content"] = "message", r.Kind, []map[string]string{{"type": content, "text": r.Text}}
-		case "call":
-			if _, dup := calls[r.ID]; dup || !safeLabel(r.ID) || r.Name == "" || !json.Valid(r.Arguments) {
-				return nativeTranscript{}, errHistory
-			}
-			calls[r.ID] = false
-			if r.ID == id {
-				if r.Name != c.ToolName || !sameArguments(r.Arguments, c.ToolInput) {
-					return nativeTranscript{}, errHistory
-				}
-				pending = true
-			}
-			p["type"], p["call_id"], p["name"], p["arguments"] = "function_call", r.ID, r.Name, r.Arguments
-		case "result":
-			done, ok := calls[r.ID]
-			if !ok || done || r.ID == id || !json.Valid(r.Output) {
-				return nativeTranscript{}, errHistory
-			}
-			calls[r.ID] = true
-			p["type"], p["call_id"], p["output"], p["is_error"] = "function_call_output", r.ID, r.Output, r.Failed
-		default:
-			return nativeTranscript{}, errHistory
+			turn = prompts[users].ID
+			users++
 		}
-		if turn == "" {
+		if err := h.append(r, turn); err != nil || buf.Len() > limit {
 			return nativeTranscript{}, errHistory
-		}
-		p["turn_id"] = turn
-		if err := write("response_item", r.Time, p); err != nil {
-			return nativeTranscript{}, err
 		}
 	}
-	if users == 0 || users != len(prompts) || lastPrompt != c.Prompt {
+	if users == 0 || users != len(prompts) || h.lastPrompt != c.Prompt {
 		return nativeTranscript{}, errHistory
 	}
-	if !pending {
-		if err := write("response_item", "", map[string]any{"type": "function_call", "call_id": id, "name": c.ToolName, "arguments": c.ToolInput, "turn_id": turn, "source": harness + ".PreToolUse"}); err != nil {
-			return nativeTranscript{}, err
+	if !h.pending {
+		if err := h.pendingHook(); err != nil || buf.Len() > limit {
+			return nativeTranscript{}, errHistory
 		}
 	}
 	return nativeTranscript{Format: "native-history-v1", Data: buf.Bytes()}, nil
+}
+
+type historyEncoder struct {
+	enc                           *json.Encoder
+	harness, id, turn, lastPrompt string
+	context                       nativeApprovalContext
+	calls                         map[string]bool
+	pending                       bool
+}
+
+func newHistoryEncoder(harness, id string, c nativeApprovalContext, w io.Writer) *historyEncoder {
+	return &historyEncoder{enc: json.NewEncoder(w), harness: harness, id: id, context: c, calls: map[string]bool{}}
+}
+func (h *historyEncoder) write(kind, at string, payload map[string]any) error {
+	row := map[string]any{"type": kind, "payload": payload}
+	if at != "" {
+		row["timestamp"] = at
+	}
+	return h.enc.Encode(row)
+}
+func (h *historyEncoder) pendingHook() error {
+	return h.write("response_item", "", map[string]any{"type": "function_call", "call_id": h.id, "name": h.context.ToolName, "arguments": h.context.ToolInput, "turn_id": h.turn, "source": h.harness + ".PreToolUse"})
+}
+func (h *historyEncoder) append(r historyRecord, userTurn string) error {
+	p := map[string]any{"source": h.harness + "." + r.Kind}
+	switch r.Kind {
+	case "user", "assistant":
+		if r.Text == "" {
+			return errHistory
+		}
+		content := "output_text"
+		if r.Kind == "user" {
+			if h.pending || userTurn == "" {
+				return errHistory
+			}
+			h.turn, h.lastPrompt = userTurn, r.Text
+			content = "input_text"
+			if err := h.write("turn_context", r.Time, map[string]any{"turn_id": h.turn}); err != nil {
+				return err
+			}
+		}
+		p["type"], p["role"], p["content"] = "message", r.Kind, []map[string]string{{"type": content, "text": r.Text}}
+	case "call":
+		if _, dup := h.calls[r.ID]; dup || !safeLabel(r.ID) || r.Name == "" || !json.Valid(r.Arguments) {
+			return errHistory
+		}
+		h.calls[r.ID] = false
+		if r.ID == h.id {
+			if r.Name != h.context.ToolName || !sameArguments(r.Arguments, h.context.ToolInput) {
+				return errHistory
+			}
+			h.pending = true
+		}
+		p["type"], p["call_id"], p["name"], p["arguments"] = "function_call", r.ID, r.Name, r.Arguments
+	case "result":
+		done, ok := h.calls[r.ID]
+		if !ok || done || r.ID == h.id || !json.Valid(r.Output) {
+			return errHistory
+		}
+		h.calls[r.ID] = true
+		p["type"], p["call_id"], p["output"], p["is_error"] = "function_call_output", r.ID, r.Output, r.Failed
+	default:
+		return errHistory
+	}
+	if h.turn == "" {
+		return errHistory
+	}
+	p["turn_id"] = h.turn
+	if err := h.write("response_item", r.Time, p); err != nil {
+		return err
+	}
+	return nil
 }

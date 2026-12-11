@@ -1,6 +1,9 @@
 package main
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"os"
+)
 
 // Approval inputs are observations from the harness. The credential operation
 // comes separately from the requester at the normal direct-operation entry.
@@ -35,6 +38,9 @@ func (r *wireResponse) sourceSnapshot() *nativeTranscript {
 }
 
 type nativeTranscript struct {
-	Format string `json:"format"`
-	Data   []byte `json:"data"`
+	Format      string `json:"format"`
+	Data        []byte `json:"data,omitempty"`
+	StreamBytes int64  `json:"stream_bytes,omitempty"`
+	FirstStep   int    `json:"first_observed_step,omitempty"`
+	file        *os.File
 }

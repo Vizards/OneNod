@@ -49,11 +49,16 @@ snapshot remains in private evidence. Disk capacity and the total deadline
 still limit collection; this does not promise arbitrarily large files can be
 indexed within 30 seconds.
 
-For agy, Claude Code and DSH, Core sends a bounded `native-history-v1`
+For agy, Claude Code and DSH, Core sends a `native-history-v1`
 snapshot frozen at the pending shell invocation. The same retrieval tools
 query visible user and assistant messages newest first and join tool inputs
 to results by native call ID. `raw_event` in these snapshots returns the
 adapter’s normalized row. A pending call has only its observed input.
+For agy and Claude Code, snapshots up to 1 MiB fit in the local JSON
+envelope. Larger snapshots stream over the same authenticated local socket
+into a private file for indexing and audit. When agy observation begins
+mid-session, the model receives a coverage notice and can search the
+corroborated turns beginning with the first observed prompt.
 
 The primary has a 30-second total budget, including admission and snapshot
 collection, with no automatic retry or model fallback. There are at most 24

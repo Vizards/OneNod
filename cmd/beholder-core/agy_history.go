@@ -1,128 +1,373 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 )
 
+// Hook results need not be repeated in the native transcript. Keep their
+// exact bytes in an unlinked session file, and only offsets in memory.
+type agySpan struct {
+	offset int64
+	length int
+}
 type agyCallReceipt struct {
-	id     string
-	name   string
-	args   json.RawMessage
-	result json.RawMessage
-	failed bool
-	ended  bool
+	id, name      string
+	args, result  agySpan
+	ended, failed bool
 }
 
-// agy omits call IDs in its planner JSONL. The native hooks carry both
-// the call ID and the execution step, including for concurrently planned tools.
+func privateHistoryFile() (*os.File, error) {
+	f, err := os.CreateTemp("", "beholder-history-")
+	if err == nil {
+		if err = os.Remove(f.Name()); err != nil {
+			f.Close()
+			return nil, err
+		}
+	}
+	return f, err
+}
+func (s *nativeSession) keepAgyBytes(data []byte) (agySpan, error) {
+	if s.receipts == nil {
+		var err error
+		s.receipts, err = privateHistoryFile()
+		if err != nil {
+			return agySpan{}, err
+		}
+	}
+	span := agySpan{s.receiptBytes, len(data)}
+	n, err := s.receipts.WriteAt(data, span.offset)
+	s.receiptBytes += int64(n)
+	return span, err
+}
+func (s *nativeSession) agyBytes(span agySpan) (json.RawMessage, error) {
+	p := make([]byte, span.length)
+	_, err := s.receipts.ReadAt(p, span.offset)
+	return p, err
+}
+func (s *nativeSession) closeReceipts() {
+	if s.receipts != nil {
+		s.receipts.Close()
+		s.receipts = nil
+	}
+}
+
+type agyPromptReceipt struct {
+	length int
+	digest [32]byte
+}
+
+func (r agyPromptReceipt) text(row agyTranscriptRow) (string, bool) {
+	const prefix = "<USER_REQUEST>\n"
+	if len(row.Content) < len(prefix)+r.length {
+		return "", false
+	}
+	text := row.Content[len(prefix) : len(prefix)+r.length]
+	return text, row.matchesPrompt(text) && sha256.Sum256([]byte(text)) == r.digest
+}
 func (s *nativeSession) observeAgyCall(event harnessEvent) bool {
 	c := event.Context
 	if c.Step == nil || *c.Step < 0 || !safeLabel(event.ToolID) || c.ToolName == "" || !json.Valid(c.ToolInput) {
 		return false
 	}
 	if s.agyCalls == nil {
-		s.agyCalls = make(map[int]*agyCallReceipt)
+		s.agyCalls = map[int]*agyCallReceipt{}
 	}
 	step := *c.Step
 	call := s.agyCalls[step]
 	if event.Phase == "tool-start" {
-		if call != nil || len(s.agyCalls) >= 4096 {
+		if call != nil || len(s.agyCalls) >= 1<<20 {
 			return false
 		}
-		s.historyBytes += len(c.ToolInput) + len(event.ToolID) + len(c.ToolName)
-		if s.historyBytes > maxNativeSnapshot {
+		args, err := s.keepAgyBytes(c.ToolInput)
+		if err != nil {
 			return false
 		}
-		s.agyCalls[step] = &agyCallReceipt{id: event.ToolID, name: c.ToolName, args: c.ToolInput}
+		s.agyCalls[step] = &agyCallReceipt{id: event.ToolID, name: c.ToolName, args: args}
 		return true
 	}
-	if call == nil || call.id != event.ToolID || call.name != c.ToolName || !sameArguments(call.args, c.ToolInput) || call.ended || (len(c.Result) > 0 && !json.Valid(c.Result)) {
+	if call == nil || call.id != event.ToolID || call.name != c.ToolName || call.ended || (len(c.Result) > 0 && !json.Valid(c.Result)) {
 		return false
 	}
-	s.historyBytes += len(c.Result)
-	if s.historyBytes > maxNativeSnapshot {
+	args, err := s.agyBytes(call.args)
+	if err != nil || !sameArguments(args, c.ToolInput) {
 		return false
 	}
-	call.result, call.failed, call.ended = c.Result, c.Failed, true
+	if len(c.Result) > 0 {
+		call.result, err = s.keepAgyBytes(c.Result)
+		if err != nil {
+			return false
+		}
+	}
+	call.ended, call.failed = true, c.Failed
 	return true
 }
 
-func agyHistory(raw []byte, s *nativeSession, id string, c nativeApprovalContext) (nativeTranscript, error) {
-	pendingMatched := false
-	var rows []historyRecord
-	var prompts []nativePromptReceipt
-	var native []agyTranscriptRow
-	for l := range bytes.Lines(raw) {
-		var r agyTranscriptRow
-		if json.Unmarshal(l, &r) != nil {
-			return nativeTranscript{}, errHistory
-		}
-		native = append(native, r)
-	}
-	for i, r := range native {
-		if r.Type == "USER_INPUT" {
-			prompt, ok := s.agyPrompts[i]
-			if !ok || !r.matchesPrompt(prompt) {
-				return nativeTranscript{}, errHistory
-			}
-			prompts = append(prompts, nativePromptReceipt{fmt.Sprintf("agy-step-%d", i), prompt})
-			rows = append(rows, historyRecord{Kind: "user", Text: prompt, Time: r.Created})
-		}
-		if r.Type == "PLANNER_RESPONSE" && r.Source == "MODEL" {
-			if r.Content != "" {
-				rows = append(rows, historyRecord{Kind: "assistant", Text: r.Content, Time: r.Created})
-			}
-			// No positional guess: verify each planner argument against the receipt
-			// for its native execution step before exposing the hook's call ID.
-			matched := make([]bool, len(r.Calls))
-			for j := i + 1; j <= len(native); j++ {
-				if j < len(native) && (native[j].Type == "PLANNER_RESPONSE" || native[j].Type == "USER_INPUT") {
-					break
-				}
-				call := s.agyCalls[j]
-				if call == nil {
-					continue
-				}
-				k := -1
-				for n, plan := range r.Calls {
-					args, err := json.Marshal(plan.Args)
-					if !matched[n] && plan.Name == call.name && err == nil && sameArguments(args, call.args) {
-						k = n
-						break
-					}
-				}
-				if k < 0 {
-					return nativeTranscript{}, errHistory
-				}
-				matched[k] = true
-				if call.id == id {
-					pendingMatched = true
-				}
-				rows = append(rows, historyRecord{Kind: "call", ID: call.id, Name: call.name, Arguments: call.args, Time: r.Created})
-			}
-			for _, ok := range matched {
-				if !ok {
-					return nativeTranscript{}, errHistory
-				}
-			}
-		}
-		if call := s.agyCalls[i]; call != nil && call.ended {
-			output := call.result
-			if len(output) == 0 {
-				// ACP can acknowledge a completed call without repeating its output.
-				// Use only the terminal row at the step named by both native hooks.
-				if r.Index == nil || *r.Index != i || r.Type != "GENERIC" || r.Source != "MODEL" || r.Status != "DONE" || call.failed || r.Content == "" {
-					return nativeTranscript{}, errHistory
-				}
-				output, _ = json.Marshal(r.Content)
-			}
-			rows = append(rows, historyRecord{Kind: "result", ID: call.id, Output: output, Failed: call.failed, Time: r.Created})
+// Process one planner group at a time. The planner omits call IDs, so each
+// name and argument pair must also match the hook at the native execution step.
+type agyProjection struct {
+	session *nativeSession
+	history *historyEncoder
+	planner agyTranscriptRow
+}
+
+func (p *agyProjection) groupComplete() bool {
+	for _, c := range p.planner.Calls {
+		if c.Name != "" {
+			return false
 		}
 	}
-	if !pendingMatched {
+	return true
+}
+func (p *agyProjection) row(i int, r agyTranscriptRow) error {
+	if r.Type == "USER_INPUT" || r.Type == "PLANNER_RESPONSE" {
+		if !p.groupComplete() {
+			return errHistory
+		}
+		p.planner = agyTranscriptRow{}
+	}
+	if r.Type == "USER_INPUT" {
+		receipt, ok := p.session.agyPrompts[i]
+		prompt, match := receipt.text(r)
+		if !ok || !match {
+			return errHistory
+		}
+		return p.history.append(historyRecord{Kind: "user", Text: prompt, Time: r.Created}, fmt.Sprintf("agy-step-%d", i))
+	}
+	if r.Type == "PLANNER_RESPONSE" && r.Source == "MODEL" {
+		p.planner = r
+		if r.Content != "" {
+			return p.history.append(historyRecord{Kind: "assistant", Text: r.Content, Time: r.Created}, "")
+		}
+		return nil
+	}
+	call := p.session.agyCalls[i]
+	if call == nil {
+		return nil
+	}
+	args, err := p.session.agyBytes(call.args)
+	if err != nil {
+		return err
+	}
+	matched := false
+	for j, plan := range p.planner.Calls {
+		if plan.Name != call.name {
+			continue
+		}
+		planned, err := json.Marshal(plan.Args)
+		if err == nil && sameArguments(planned, args) {
+			p.planner.Calls[j].Name = ""
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return errHistory
+	}
+	if err = p.history.append(historyRecord{Kind: "call", ID: call.id, Name: call.name, Arguments: args, Time: p.planner.Created}, ""); err != nil {
+		return err
+	}
+	if !call.ended {
+		return nil
+	}
+	var output json.RawMessage
+	if call.result.length > 0 {
+		output, err = p.session.agyBytes(call.result)
+	} else {
+		if r.Index == nil || *r.Index != i || r.Type != "GENERIC" || r.Source != "MODEL" || r.Status != "DONE" || call.failed || r.Content == "" {
+			return errHistory
+		}
+		output, err = json.Marshal(r.Content)
+	}
+	if err != nil {
+		return err
+	}
+	return p.history.append(historyRecord{Kind: "result", ID: call.id, Output: output, Failed: call.failed, Time: r.Created}, "")
+}
+
+// Find the latest user turn when attaching to an already-running harness.
+// Only subsequent protected receipts are eligible for the normalized history.
+func agyObservationStart(f *os.File, size int64) (int64, int, error) {
+	offset := size
+	var end [1]byte
+	if _, err := f.ReadAt(end[:], size-1); err != nil {
+		return 0, 0, err
+	}
+	if end[0] != '\n' {
+		offset++
+	}
+	step := -1
+	found, _, err := visitSessionLinesReverse(f, size, size, func(line []byte) (bool, error) {
+		offset -= int64(len(line) + 1)
+		var row struct {
+			Type  string
+			Index *int `json:"step_index"`
+		}
+		if json.Unmarshal(line, &row) != nil || row.Index == nil || *row.Index < 0 {
+			return false, errHistory
+		}
+		if row.Type == "USER_INPUT" {
+			step = *row.Index
+			return true, nil
+		}
+		return false, nil
+	})
+	if err != nil || !found || offset < 0 {
+		return 0, 0, errHistory
+	}
+	return offset, step, nil
+}
+
+// Hash exactly the bytes seen by the parser. The bound invocation may gain
+// a terminal row while awaiting the model, but cannot silently change turns.
+func readAgyTurn(f *os.File, source *nativeFilePrefix, s *nativeSession, e nativeApprovalContext, prior *nativeFilePrefix, projection *agyProjection) (int, error) {
+	start, first := s.agyOffset, s.agyFirst
+	if s.agyFile == nil {
+		var err error
+		start, first, err = agyObservationStart(f, source.size)
+		if err != nil {
+			return 0, err
+		}
+	} else if !os.SameFile(s.agyFile, source.file) {
+		return 0, errHistory
+	}
+	end := source.size
+	if prior != nil {
+		if !os.SameFile(prior.file, source.file) || end < prior.size {
+			return 0, errHistory
+		}
+		source.size = prior.size
+	}
+	if start >= source.size {
+		return 0, errHistory
+	}
+	source.start, source.first = start, first
+	var raw io.Reader = io.NewSectionReader(f, start, source.size-start)
+	anchorHash := sha256.New()
+	if a := s.anchor; a != nil {
+		if !os.SameFile(a.file, source.file) || a.prefixSize > source.size || a.prefixSize < start {
+			return 0, errHistory
+		}
+		raw = io.MultiReader(io.TeeReader(io.NewSectionReader(f, start, a.prefixSize-start), anchorHash), io.NewSectionReader(f, a.prefixSize, source.size-a.prefixSize))
+	}
+	digest := sha256.New()
+	bounded := &io.LimitedReader{R: raw, N: source.size - start}
+	hashed := io.TeeReader(bounded, digest)
+	offset, i := start, first
+	if a := s.anchor; projection == nil && a != nil {
+		// Recheck the original bytes while avoiding repeated JSON decoding
+		// of previous, already corroborated turns on every hook.
+		if a.turnOffset < start || a.turnOffset >= a.prefixSize {
+			return 0, errHistory
+		}
+		if _, err := io.CopyN(io.Discard, hashed, a.turnOffset-start); err != nil {
+			return 0, err
+		}
+		offset, i = a.turnOffset, a.step
+	}
+	scanner := newSessionScanner(hashed)
+	lineStart := offset
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		advance, line, err := bufio.ScanLines(data, atEOF)
+		lineStart, offset = offset, offset+int64(advance)
+		return advance, line, err
+	})
+	latest := -1
+	prompt, command := false, false
+	hasPlans := false
+	for scanner.Scan() {
+		var row agyTranscriptRow
+		if json.Unmarshal(scanner.Bytes(), &row) != nil || row.Index == nil || *row.Index != i {
+			return 0, errHistory
+		}
+		if latest < 0 && row.Type != "USER_INPUT" {
+			return 0, errHistory
+		}
+		if row.Type == "USER_INPUT" {
+			source.turnOffset = lineStart
+			latest, prompt, command, hasPlans = i, row.matchesPrompt(e.Prompt), false, false
+		}
+		if row.Type == "PLANNER_RESPONSE" && row.Source == "MODEL" {
+			command = agyCommandMatches(row, e)
+			hasPlans = hasPlans || len(row.Calls) > 0
+		}
+		if projection != nil {
+			if err := projection.row(i, row); err != nil {
+				return 0, err
+			}
+		}
+		i++
+	}
+	copy(source.digest[:], digest.Sum(nil))
+	if scanner.Err() != nil || bounded.N != 0 || (prior != nil && prior.digest != source.digest) ||
+		(s.anchor != nil && !bytes.Equal(s.anchor.prefixHash[:], anchorHash.Sum(nil))) ||
+		latest < 0 || !prompt || (e.EventName == "PreToolUse" && !command) || (s.agyFile == nil && hasPlans) {
+		return 0, errHistory
+	}
+	if projection != nil {
+		if err := projection.row(i, agyTranscriptRow{}); err != nil || !projection.groupComplete() || !projection.history.pending || projection.history.lastPrompt != e.Prompt {
+			return 0, errHistory
+		}
+	}
+	if end > source.size {
+		tail := newSessionScanner(io.NewSectionReader(f, source.size, end-source.size))
+		for tail.Scan() {
+			var r agyTranscriptRow
+			if json.Unmarshal(tail.Bytes(), &r) != nil || r.Index == nil || *r.Index != i || r.Type == "USER_INPUT" || r.Type == "PLANNER_RESPONSE" {
+				return 0, errHistory
+			}
+			i++
+		}
+		if tail.Err() != nil {
+			return 0, errHistory
+		}
+	}
+	return latest, nil
+}
+
+func (s *nativeTranscript) close() {
+	clear(s.Data)
+	if s.file != nil {
+		s.file.Close()
+		s.file = nil
+	}
+}
+
+func (store *nativeEvidenceStore) captureAgyHistory(s *nativeSession, tool *nativeTool, id string, uid uint32) (nativeTranscript, error) {
+	f, err := privateHistoryFile()
+	if err != nil {
+		return nativeTranscript{}, err
+	}
+	retained := false
+	defer func() {
+		if !retained {
+			f.Close()
+		}
+	}()
+	writer := bufio.NewWriter(f)
+	projection := agyProjection{session: s, history: newHistoryEncoder("agy", id, tool.event, writer)}
+	_, _, step, err := store.readTurn(s, tool.event, uid, &tool.source, &projection)
+	if err != nil || step != tool.step {
 		return nativeTranscript{}, errHistory
 	}
-	return historySnapshot("agy", prompts, rows, id, c)
+	if err := writer.Flush(); err != nil {
+		return nativeTranscript{}, err
+	}
+	n, err := f.Seek(0, io.SeekCurrent)
+	if err != nil || n <= 0 {
+		return nativeTranscript{}, errHistory
+	}
+	result := nativeTranscript{Format: "native-history-v1", FirstStep: s.agyFirst}
+	if n <= maxNativeSnapshot {
+		result.Data = make([]byte, n)
+		_, err = f.ReadAt(result.Data, 0)
+		return result, err
+	}
+	result.file, result.StreamBytes, retained = f, n, true
+	return result, nil
 }

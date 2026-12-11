@@ -277,6 +277,14 @@ func (client *shadowGatekeeperClient) exchangeWithin(
 	if err := json.NewEncoder(connection).Encode(*request); err != nil {
 		return gatekeeperLocalResponse{}, err
 	}
+	if snapshot := request.HarnessSnapshot; snapshot != nil && snapshot.StreamBytes > 0 {
+		if snapshot.file == nil {
+			return gatekeeperLocalResponse{}, errors.New("missing native history")
+		}
+		if n, err := io.Copy(connection, io.NewSectionReader(snapshot.file, 0, snapshot.StreamBytes)); err != nil || n != snapshot.StreamBytes {
+			return gatekeeperLocalResponse{}, errors.New("native history transfer failed")
+		}
+	}
 	expectedRequestID := request.RequestID
 	var response gatekeeperLocalResponse
 	if json.NewDecoder(io.LimitReader(connection, maximumWireSize+1)).Decode(&response) != nil ||

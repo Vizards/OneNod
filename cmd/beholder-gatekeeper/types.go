@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"os"
 	"time"
 )
 
@@ -496,6 +497,9 @@ type decisionRecord struct {
 func stringPointer(value string) *string { return &value }
 
 type nativeTranscript struct {
-	Format string `json:"format"`
-	Data   []byte `json:"data"`
+	Format      string `json:"format"`
+	Data        []byte `json:"data,omitempty"`
+	StreamBytes int64  `json:"stream_bytes,omitempty"`
+	FirstStep   int    `json:"first_observed_step,omitempty"`
+	file        *os.File
 }

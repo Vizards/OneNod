@@ -119,11 +119,15 @@ func buildRetrievalDecisionInput(request localDecisionRequest, aliases map[strin
 		return fail("retrieval-snapshot-read-failed")
 	}
 	target := externalizeTarget(request.ActualRequest, aliases)
+	coverage := ""
+	if s := request.HarnessSnapshot; s != nil && s.FirstStep > 0 {
+		coverage = "History starts at the first locally observed user turn. Earlier unobserved turns are unavailable."
+	}
 	initial, err := json.Marshal(struct {
 		Pending verifiedExternalTarget `json:"pending_request"`
 	}{verifiedExternalTarget{
 		VerificationScope: actualRequestVerification, Surface: target.Surface, Operation: target.Operation, TargetKind: target.TargetKind,
-		TargetID: target.TargetID, TargetAlias: target.TargetAlias, KeyFingerprint: target.KeyFingerprint, RemoteUser: target.RemoteUser, HostKeyFingerprint: target.HostKeyFingerprint}})
+		TargetID: target.TargetID, TargetAlias: target.TargetAlias, KeyFingerprint: target.KeyFingerprint, RemoteUser: target.RemoteUser, HostKeyFingerprint: target.HostKeyFingerprint, HistoryCoverage: coverage}})
 	if err != nil {
 		_ = store.Close()
 		clear(requestBytes)

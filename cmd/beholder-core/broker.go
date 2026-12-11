@@ -114,6 +114,9 @@ func (broker *broker) close() {
 		return
 	}
 	for _, s := range broker.nativeStores {
+		for _, session := range s.sessions {
+			session.closeReceipts()
+		}
 		if s.root != nil {
 			s.root.Close()
 		}

@@ -54,6 +54,7 @@ type beholderOperationTarget struct {
 }
 
 type beholderWireRequest struct {
+	SSHPeerToken      []byte                   `json:"ssh_peer_token,omitempty"`
 	observation       *transportObservation    // Local only; never encoded on the wire.
 	TraceID           string                   `json:"trace_id,omitempty"`
 	SchemaVersion     int                      `json:"schema_version"`
@@ -179,7 +180,7 @@ func requestBeholderSSHLease(deps dependencies, purpose string) (beholderSSHLeas
 		return beholderSSHLease{}, errors.New("invalid Beholder SSH lease purpose")
 	}
 	threadID := os.Getenv("CODEX_THREAD_ID")
-	if !safeBeholderToken(threadID, 8, 128) {
+	if !safeBeholderToken(threadID, 8, 128) || beholdercontext.HasNativeHarnessAncestor() {
 		return beholderSSHLease{}, errors.New("Beholder task binding is unavailable")
 	}
 	called := false
@@ -262,7 +263,7 @@ func observeBeholderAgentOperation(
 	binding string,
 	target beholderOperationTarget,
 ) (string, error) {
-	disposition, _, err := observeBeholderAgentOperationWithEvidence(deps, binding, target, "", "")
+	disposition, _, err := observeBeholderAgentOperationWithEvidence(deps, binding, target, "", "", nil)
 	return disposition, err
 }
 
@@ -271,14 +272,18 @@ func observeBeholderAgentOperationWithEvidence(
 	binding string,
 	target beholderOperationTarget,
 	requesterDeviceID, traceID string,
+	peerToken []byte,
 ) (string, beholderObservation, error) {
-	if deps.beholder == nil || !safeBeholderToken(binding, 32, 256) || !validBeholderOperationTarget(target) {
+	validBinding := safeBeholderToken(binding, 32, 256) && len(peerToken) == 0
+	validPeer := binding == "" && len(peerToken) == 32
+	if deps.beholder == nil || (!validBinding && !validPeer) || !validBeholderOperationTarget(target) {
 		return "escalate", beholderObservation{}, errors.New("Beholder Agent operation binding is unavailable")
 	}
 	response, err := deps.beholder(beholderWireRequest{
 		TraceID:           traceID,
 		SchemaVersion:     beholderProtocolSchemaVersion,
 		Kind:              "agent-operation",
+		SSHPeerToken:      peerToken,
 		Binding:           binding,
 		Operation:         &target,
 		RequesterDeviceID: requesterDeviceID,

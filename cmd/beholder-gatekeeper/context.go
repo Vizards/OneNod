@@ -17,6 +17,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Vizards/OneNod/cmd/beholder-gatekeeper/internal/modelcontract"
@@ -115,6 +116,20 @@ func openDecisionCapture(request localDecisionRequest) (*transcriptCapture, erro
 	if !request.validTranscriptSource() {
 		return nil, errors.New("invalid native snapshot")
 	}
+	if streamed := request.HarnessSnapshot.file; streamed != nil {
+		fd, err := syscall.Dup(int(streamed.Fd()))
+		if err != nil {
+			return nil, err
+		}
+		syscall.CloseOnExec(fd)
+		f := os.NewFile(uintptr(fd), "native-history")
+		info, err := f.Stat()
+		if err != nil || info.Size() != request.HarnessSnapshot.StreamBytes {
+			f.Close()
+			return nil, errors.New("invalid streamed native history")
+		}
+		return &transcriptCapture{file: f, info: info, capturedAt: time.Now().UTC()}, nil
+	}
 	f, err := os.CreateTemp("", "beholder-native-snapshot-")
 	if err != nil {
 		return nil, err
@@ -142,6 +157,9 @@ func (request localDecisionRequest) validTranscriptSource() bool {
 		return filepath.IsAbs(request.TranscriptPath)
 	}
 	snapshot := request.HarnessSnapshot
+	if snapshot.StreamBytes != 0 {
+		return request.TranscriptPath == "" && snapshot.Format == "native-history-v1" && snapshot.StreamBytes > 0 && len(snapshot.Data) == 0 && snapshot.file != nil
+	}
 	return request.TranscriptPath == "" && (snapshot.Format == "agy-session-jsonl" || retrieval.IsNativeHookSnapshot(snapshot.Format)) && len(snapshot.Data) > 0 && len(snapshot.Data) <= 1024*1024
 }
 

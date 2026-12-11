@@ -100,6 +100,7 @@ type modelInputToolCall struct {
 }
 
 type verifiedExternalTarget struct {
+	HistoryCoverage    string          `json:"history_coverage,omitempty"`
 	VerificationScope  string          `json:"verification_scope"`
 	Surface            string          `json:"surface"`
 	Operation          string          `json:"operation"`

@@ -131,9 +131,11 @@ deployment confirmation. Its dogfooding limitations are explicit:
   the decision. Core checks the process lifetime, explicit turn and shell
   tool for standalone and embedded agy. A vendor signature and configured
   build pin supply additional evidence for production signing. It freezes
-  visible messages and native tool calls and results at the shell invocation
-  (up to 1 MiB). It correlates a direct
-  requester under that runtime, and rechecks the binding before signing.
+  visible messages and native tool calls and results at the shell invocation.
+  Raw JSONL size does not gate review. A protected prompt hook can start
+  observation mid-session at a corroborated user turn. Earlier unobserved
+  rows are excluded, and the reviewer receives a coverage notice. Core
+  checks the observed file prefix again before issuing a permit.
   A shared runtime serving multiple session IDs is ineligible. Native hooks
   and same-user files still have the call-to-spawn limitations above. The
   model can return an incorrect decision or an invalid response. Interactive
@@ -149,6 +151,13 @@ deployment confirmation. Its dogfooding limitations are explicit:
   an unsupported user content block, compacted history or ambiguous execution
   sends the request to interactive approval. The same-user file and
   call-to-spawn limitations also apply here.
+- For Git commit signing and SSH authentication under agy or Claude Code,
+  the pinned OneNod Agent supplies the kernel audit token of its connected
+  OpenSSH client. Core verifies the live system `ssh-keygen` or `ssh`,
+  locates its execution under the observed harness and binds the decision
+  to the exact outgoing request digest. SSH authentication also requires
+  a verified session binding to the host key and remote user. Missing or
+  ambiguous bindings keep the ordinary interactive approval path.
 - The native DSH adapter observes fresh-session text tagged as user input by
   DSH, plus the visible conversation and tool exchanges in that agent’s
   session at the pending shell invocation. OneNod cannot identify the person

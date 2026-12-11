@@ -101,7 +101,7 @@ unreachable sockets give an unresolved result. Check `accepted` and
 This receiver only tests attribution. Stop the receiver and remove the
 disposable hooks after a run.
 
-## Managed approval evidence for direct agy requests
+## Managed approval evidence for agy requests
 
 Both Antigravity entry points use the same adapter. It takes the complete
 `lastUserInput` received by the native harness, including text supplied by
@@ -136,10 +136,20 @@ execution step and call ID. The model can retrieve visible user and
 assistant messages, completed tool exchanges and the pending shell call. Signed permits bind the requester and
 the digest of the exact outbound operation. Missing observations, concurrent
 tool ambiguity, a changed transcript prefix, or an ended execution during
-review preserve interactive approval. This prototype covers direct `may`
-requests under `run_command`; SSH and Git retain their existing bindings.
+review preserve interactive approval. A protected `PreInvocation` can resume observation of a running agy
+session at a corroborated user turn. The reviewer can search forward
+from that turn, including completed calls and their results by ID. The
+snapshot marks partial coverage. Core checks the observed transcript bytes
+against the bound prefix and streams large normalized snapshots to Gatekeeper.
 
-## Managed approval evidence for direct Claude Code requests
+Direct requests, Git commit signing, and SSH authentication use these same
+harness hooks for both agy and Claude Code. The local Agent identifies its
+connected system OpenSSH client from the macOS socket. Core checks the
+client and its ancestry and selects the active tool under that runtime.
+SSH authentication requires the verified remote user and host-key binding.
+Existing managed hook registrations cover both additional operations.
+
+## Managed approval evidence for Claude Code requests
 
 Standalone Claude Code and an embedded Claude Code process use the same
 `--harness claude` worker. On macOS, set `--claude-session-root` to the
@@ -168,7 +178,7 @@ For fresh sessions, Core records the exact prompt ID and text from each
 those receipts in order against user rows in the hook's session transcript,
 then binds the open native call to a live execution under that runtime.
 Core scans up to 64 MiB of JSONL, keeps the links through attachment rows,
-and limits the normalized approval history to 1 MiB. The original file and
+and limits the visible projection and normalized approval history to 16 MiB. The original file and
 its byte prefix are verified again at request admission and before signing.
 Gatekeeper can retrieve the submissions, assistant replies, and native
 `tool_use` and `tool_result` blocks by exact `tool_use_id`. The pending

@@ -24,9 +24,13 @@ type nativeEvidenceStore struct {
 }
 
 type nativeSession struct {
-	agyPrompts     map[int]string
+	agyPrompts     map[int]agyPromptReceipt
+	agyFile        os.FileInfo
+	agyOffset      int64
+	agyFirst       int
+	receipts       *os.File
+	receiptBytes   int64
 	agyCalls       map[int]*agyCallReceipt
-	historyBytes   int
 	prompts        []nativePromptReceipt
 	promptBytes    int
 	transcriptPath string
@@ -40,7 +44,8 @@ type nativeSession struct {
 	generation     uint64
 }
 type nativeAnchor struct {
-	prefixSize int
+	turnOffset int64
+	prefixSize int64
 	prefixHash [sha256.Size]byte
 	step       int
 	prompt     [sha256.Size]byte
@@ -56,9 +61,12 @@ type nativeTool struct {
 
 // The binding covers the original file bytes, including fields omitted from model evidence.
 type nativeFilePrefix struct {
-	file   os.FileInfo
-	size   int64
-	digest [sha256.Size]byte
+	turnOffset int64
+	start      int64
+	first      int
+	file       os.FileInfo
+	size       int64
+	digest     [sha256.Size]byte
 }
 
 func newNativeEvidenceStore(harness, root string, registrations []string) (*nativeEvidenceStore, error) {
@@ -96,7 +104,7 @@ func (s *nativeEvidenceStore) runtimeIndex(peer processChain) int {
 	return -1
 }
 
-// Bound the normalized evidence that can be sent for approval.
+// Maximum inline native evidence in the local Gatekeeper JSON envelope.
 // A transcript alone cannot open a tool window or nominate its runtime.
 const maxNativeSnapshot = 1024 * 1024
 
@@ -127,7 +135,7 @@ func agyCommandMatches(row agyTranscriptRow, event nativeApprovalContext) bool {
 	return json.Unmarshal(row.Calls[0].Args["CommandLine"], &command) == nil && command == input.CommandLine
 }
 
-func (s *nativeEvidenceStore) readTurn(session *nativeSession, e nativeApprovalContext, uid uint32, prior *nativeFilePrefix) ([]byte, *nativeFilePrefix, int, error) {
+func (s *nativeEvidenceStore) readTurn(session *nativeSession, e nativeApprovalContext, uid uint32, prior *nativeFilePrefix, projection *agyProjection) ([]byte, *nativeFilePrefix, int, error) {
 	id := session.id
 	bad := errors.New("turn-unverified")
 	if !nativeSessionID.MatchString(id) || e.Prompt == "" || len(e.Prompt) > maximumTransientContextSize || !filepath.IsAbs(e.CWD) {
@@ -157,17 +165,17 @@ func (s *nativeEvidenceStore) readTurn(session *nativeSession, e nativeApprovalC
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	limit := int64(maxNativeSnapshot)
-	if s.harness == "claude" {
-		limit = maximumRecentEventScanSize
-	}
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > limit {
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || (s.harness == "claude" && info.Size() > maximumRecentEventScanSize) {
 		return nil, nil, 0, bad
 	}
 	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Uid != uid || stat.Nlink != 1 {
 		return nil, nil, 0, bad
 	}
 	source := &nativeFilePrefix{file: info, size: info.Size()}
+	if s.harness == "agy" {
+		step, err := readAgyTurn(f, source, session, e, prior, projection)
+		return nil, source, step, err
+	}
 	if prior != nil {
 		if !os.SameFile(info, prior.file) || source.size < prior.size {
 			return nil, nil, 0, bad
@@ -178,46 +186,18 @@ func (s *nativeEvidenceStore) readTurn(session *nativeSession, e nativeApprovalC
 	input := &io.LimitedReader{R: f, N: info.Size() + 1}
 	hash := sha256.New()
 	reader := io.MultiReader(io.TeeReader(io.LimitReader(input, source.size), hash), input)
-	var raw []byte
-	if s.harness == "claude" {
-		raw, err = readClaudeRows(reader)
-	} else {
-		raw, err = io.ReadAll(reader)
-	}
+	raw, err := readClaudeRows(reader)
 	copy(source.digest[:], hash.Sum(nil))
 	if err != nil || input.N != 1 || (prior != nil && prior.digest != source.digest) {
 		clear(raw)
 		return nil, nil, 0, bad
 	}
-	if s.harness == "claude" {
-		step, err := verifyClaudeTranscript(raw, session, e)
-		if err != nil {
-			clear(raw)
-			return nil, nil, 0, err
-		}
-		return raw, source, step, nil
+	step, err := verifyClaudeTranscript(raw, session, e)
+	if err != nil {
+		clear(raw)
+		return nil, nil, 0, err
 	}
-	latest := -1
-	matches := false
-	commandMatches := false
-
-	for i, line := range bytes.Split(bytes.TrimSuffix(raw, []byte("\n")), []byte("\n")) {
-		var row agyTranscriptRow
-		if json.Unmarshal(line, &row) != nil || row.Index == nil || *row.Index != i {
-			return nil, nil, 0, bad
-		}
-		if row.Type == "USER_INPUT" {
-			latest = i
-			commandMatches = false
-			matches = row.matchesPrompt(e.Prompt)
-		} else if row.Type == "PLANNER_RESPONSE" && row.Source == "MODEL" {
-			commandMatches = agyCommandMatches(row, e)
-		}
-	}
-	if latest < 0 || !matches || (e.EventName == "PreToolUse" && !commandMatches) {
-		return nil, nil, 0, bad
-	}
-	return raw, source, latest, nil
+	return raw, source, step, nil
 }
 
 func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, peer processChain) wireResponse {
@@ -244,10 +224,12 @@ func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, p
 	if s == nil {
 		for k, old := range store.sessions {
 			if !b.processAlive(old.runtime) {
+				old.closeReceipts()
 				delete(store.sessions, k)
 			}
 		}
-		if len(store.sessions) >= 256 || event.Phase != "session-start" {
+		recoverPrompt := store.harness == "agy" && event.Phase == "prompt" && c.EventName == "PreInvocation"
+		if len(store.sessions) >= 256 || (event.Phase != "session-start" && !recoverPrompt) {
 			return responseWithError(r, store.harness+"-session-start-missing")
 		}
 		s = &nativeSession{runtime: run, id: event.SessionID, transcriptPath: c.TranscriptPath, seen: map[string]bool{}, active: map[string]*nativeTool{}}
@@ -278,39 +260,39 @@ func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, p
 			}
 			break
 		}
-		raw, source, step, err := store.readTurn(s, *c, b.allowedUID, nil)
-		defer clear(raw)
+		_, source, step, err := store.readTurn(s, *c, b.allowedUID, nil, nil)
 		digest := sha256.Sum256([]byte(c.Prompt))
-		if err != nil || (s.anchor != nil && (step < s.anchor.step || !s.anchor.matchesPrefix(raw) || !os.SameFile(source.file, s.anchor.file) || (step == s.anchor.step && digest != s.anchor.prompt))) {
+		if err != nil || (s.anchor != nil && (step < s.anchor.step || !os.SameFile(source.file, s.anchor.file) || (step == s.anchor.step && digest != s.anchor.prompt))) {
 			s.generation++
-			s.anchor = nil
 			clear(s.active)
+			s.activeTurn = false
+			if s.agyFile == nil {
+				s.closeReceipts()
+				delete(store.sessions, key)
+			}
 			return responseWithError(r, store.harness+"-turn-unverified")
 		}
 		if s.agyPrompts == nil {
-			s.agyPrompts = map[int]string{}
+			s.agyPrompts = map[int]agyPromptReceipt{}
 		}
-		if _, known := s.agyPrompts[step]; !known {
-			s.historyBytes += len(c.Prompt)
-			if s.historyBytes > maxNativeSnapshot {
-				s.conflict = true
-				return responseWithError(r, "agy-history-capacity")
-			}
+		if s.agyFile == nil {
+			s.agyFile, s.agyOffset, s.agyFirst = source.file, source.start, source.first
 		}
-		s.agyPrompts[step] = c.Prompt
+		s.activeTurn = true
+		s.agyPrompts[step] = agyPromptReceipt{length: len(c.Prompt), digest: digest}
 		if s.anchor == nil || step != s.anchor.step {
 			s.generation++
 			clear(s.active)
-			s.anchor = &nativeAnchor{step: step, file: source.file, prompt: digest, prefixHash: source.digest, prefixSize: len(raw)}
+			s.anchor = &nativeAnchor{step: step, file: source.file, prompt: digest, prefixHash: source.digest, prefixSize: source.size, turnOffset: source.turnOffset}
 		}
 	case "session-end":
+		s.closeReceipts()
 		s.prompts = nil
 		s.conflict = true
 		clear(s.active)
 	case "turn-end":
 		s.activeTurn = false
 		s.generation++
-		s.anchor = nil
 		clear(s.active)
 	case "tool-start":
 		if !safeLabel(event.ToolID) || c.ToolName != store.shellTool() || !json.Valid(c.ToolInput) || len(c.ToolInput) > maximumTransientContextSize {
@@ -344,15 +326,13 @@ func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, p
 			s.active[event.ToolID] = &nativeTool{snapshot: snapshot, event: *c, opened: b.now(), step: len(s.prompts) - 1}
 			break
 		}
-		raw, source, step, err := store.readTurn(s, *c, b.allowedUID, nil)
+		raw, source, step, err := store.readTurn(s, *c, b.allowedUID, nil, nil)
 		defer clear(raw)
-		if err != nil || (store.harness == "agy" && (s.anchor == nil || !s.anchor.matchesPrefix(raw) || s.anchor.step != step || s.anchor.prompt != sha256.Sum256([]byte(c.Prompt)) || !os.SameFile(source.file, s.anchor.file))) {
+		if err != nil || (store.harness == "agy" && (!s.activeTurn || s.anchor == nil || s.anchor.step != step || s.anchor.prompt != sha256.Sum256([]byte(c.Prompt)) || !os.SameFile(source.file, s.anchor.file))) {
 			return responseWithError(r, store.harness+"-turn-unverified")
 		}
 		var snapshot nativeTranscript
-		if store.harness == "agy" {
-			snapshot, err = agyHistory(raw, s, event.ToolID, *c)
-		} else {
+		if store.harness == "claude" {
 			var rows []historyRecord
 			rows, err = claudeHistory(raw, s)
 			if err == nil {
@@ -396,20 +376,42 @@ func (b *broker) admitNative(store *nativeEvidenceStore, peer processChain, nonc
 	if tool == nil || execution.ParentPID != runtime.PID || born.Before(tool.opened.Truncate(time.Microsecond)) || b.now().Sub(tool.opened) > 5*time.Minute {
 		return responseWithError(r, store.harness+"-execution-unverified")
 	}
-	snapshot := nativeTranscript{Format: tool.snapshot.Format, Data: bytes.Clone(tool.snapshot.Data)}
-	if store.harness != "dsh" {
-		raw, _, step, err := store.readTurn(s, tool.event, b.allowedUID, &tool.source)
+	var snapshot nativeTranscript
+	if store.harness == "agy" {
+		var err error
+		snapshot, err = store.captureAgyHistory(s, tool, id, b.allowedUID)
+		if err != nil {
+			return responseWithError(r, "agy-history-unavailable")
+		}
+	} else if store.harness == "claude" {
+		raw, _, step, err := store.readTurn(s, tool.event, b.allowedUID, &tool.source, nil)
 		clear(raw)
 		if err != nil || step != tool.step {
-			clear(snapshot.Data)
-			return responseWithError(r, store.harness+"-turn-unverified")
+			return responseWithError(r, "claude-turn-unverified")
+		}
+	}
+	if store.harness != "agy" {
+		snapshot.Format = tool.snapshot.Format
+		if len(tool.snapshot.Data) <= maxNativeSnapshot {
+			snapshot.Data = bytes.Clone(tool.snapshot.Data)
+		} else {
+			f, err := privateHistoryFile()
+			if err != nil {
+				return responseWithError(r, store.harness+"-history-unavailable")
+			}
+			n, err := f.Write(tool.snapshot.Data)
+			if err != nil {
+				f.Close()
+				return responseWithError(r, store.harness+"-history-unavailable")
+			}
+			snapshot.file, snapshot.StreamBytes = f, int64(n)
 		}
 	}
 	generation := s.generation
 	ref := b.keyedRef("nonce", []byte(nonce))
 	b.expireLocked(b.now())
 	if s.seen[ref] || len(s.seen) >= 4096 {
-		clear(snapshot.Data)
+		snapshot.close()
 		return responseWithError(r, "request-replay-or-capacity")
 	}
 	s.seen[ref] = true
@@ -441,15 +443,11 @@ func (b *broker) admitNative(store *nativeEvidenceStore, peer processChain, nonc
 		if store.harness == "dsh" {
 			return true
 		}
-		data, _, n, err := store.readTurn(s, tool.event, b.allowedUID, &tool.source)
+		data, _, n, err := store.readTurn(s, tool.event, b.allowedUID, &tool.source, nil)
 		defer clear(data)
 		return err == nil && n == tool.step
 	}}
 	return r
-}
-
-func (anchor *nativeAnchor) matchesPrefix(data []byte) bool {
-	return len(data) >= anchor.prefixSize && sha256.Sum256(data[:anchor.prefixSize]) == anchor.prefixHash
 }
 
 func (s *nativeEvidenceStore) shellTool() string {

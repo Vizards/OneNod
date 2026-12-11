@@ -63,6 +63,7 @@ type transportCoordinator struct {
 	outcomeWorker    sync.WaitGroup
 	closed           bool
 	agentIdentity    trustedExecutableIdentity
+	agentPinMu       sync.Mutex
 	agentInstanceRef string
 	agentUID         uint32
 }
@@ -419,6 +420,33 @@ func (coordinator *transportCoordinator) observeAgentOperation(
 	}
 }
 
+// The pinned Agent supplies the kernel audit token from its accepted OpenSSH
+// connection. No thread selector, shim, or user-provided PID is authoritative.
+func (coordinator *transportCoordinator) observeNativeSSH(token []byte, target operationTarget, peer processChain, device string) wireResponse {
+	if !coordinator.validAgentPeer(peer, coordinator.broker.allowedUID) || !validOperationTarget(target) || !safeDecisionField(device, 128, false) ||
+		target.Surface != "ssh-agent" || target.TargetKind != "ssh-key" {
+		return transportError("operation-binding-invalid")
+	}
+	client, err := nativeSSHClient(token, target)
+	if err != nil || client.Nodes[0].UID != coordinator.broker.allowedUID || client.Nodes[0].RealUID != coordinator.broker.allowedUID {
+		return transportError("ssh-client-unverified")
+	}
+	store := coordinator.broker.nativeForPeer(client)
+	if store == nil || (store.harness != "agy" && store.harness != "claude") {
+		return transportError("task-binding-unverified")
+	}
+	// The digest includes the fresh idempotency key and signed Agent session proof.
+	checked := coordinator.broker.admitNative(store, client, target.PayloadDigest, target)
+	if !checked.Accepted {
+		called := false
+		checked.ModelCalled = &called
+		return checked
+	}
+	checked.Disposition, checked.EvidenceID, checked.Authorization = coordinator.broker.runGatekeeperWithEvidence(&checked, target, device)
+	coordinator.registerOutcome(checked.EvidenceID, target, peer.Nodes[0])
+	return checked
+}
+
 func (coordinator *transportCoordinator) checkDirectOperation(
 	threadID, nonce string,
 	target operationTarget,
@@ -668,6 +696,8 @@ func (coordinator *transportCoordinator) validAgentPeer(peer processChain, expec
 			return false
 		}
 		peerRef := coordinator.broker.processRef(peer.Nodes[0])
+		coordinator.agentPinMu.Lock()
+		defer coordinator.agentPinMu.Unlock()
 		if peerRef == coordinator.agentInstanceRef {
 			return true
 		}

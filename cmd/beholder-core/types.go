@@ -80,6 +80,7 @@ type requestObservation struct {
 }
 
 type wireRequest struct {
+	SSHPeerToken      []byte                `json:"ssh_peer_token,omitempty"`
 	HarnessEvent      *harnessEvent         `json:"harness_event,omitempty"`
 	Lifecycle         *lifecycleObservation `json:"lifecycle,omitempty"`
 	TraceID           string                `json:"trace_id,omitempty"`
@@ -163,7 +164,7 @@ func (response *wireResponse) clearTransient() {
 	}
 	response.decisionContext = nil
 	if response.approvalSource != nil {
-		clear(response.approvalSource.snapshot.Data)
+		response.approvalSource.snapshot.close()
 	}
 	response.approvalSource = nil
 	response.decisionTranscriptPath = ""
