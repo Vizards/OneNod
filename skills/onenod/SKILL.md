@@ -1,6 +1,6 @@
 ---
 name: onenod
-description: Install, update, troubleshoot, or operate OneNod for Gateway deployment, Mac/PWA enrollment, approved 1Password reads and item changes, website login and form filling in Chrome, SSH/Git signing, shell plugins, local fallback, and explicit credential migration. Excludes source-only development.
+description: Install, update, troubleshoot, or operate OneNod for Gateway deployment, Mac/PWA enrollment, approved 1Password reads and item changes, website login, form filling, and OAuth/confirmation clicks in Chrome, macOS system authentication dialogs and sudo, SSH/Git signing, shell plugins, local fallback, and explicit credential migration. Excludes source-only development.
 ---
 
 # OneNod
@@ -17,13 +17,13 @@ Load the applicable reference, then only the leaves it selects:
 
 | Task | Reference |
 | --- | --- |
-| Sign in to a website or fill a Chrome form with Agent vault fields on a Mac | [Chrome form filling](references/chrome-form-fill.md) |
-| Credential reads, item changes, SSH/Git signing, normal request failures | [Daily use](references/daily-use.md) |
+| Sign in to a website, fill a Chrome form, or approve an OAuth/confirmation click on a Mac | [Chrome form filling](references/chrome-form-fill.md) |
+| Credential reads, item changes, macOS system auth / `sudo`, SSH/Git signing, normal request failures | [Daily use](references/daily-use.md) |
 | Enable or troubleshoot Shell Plugin command routing | [Shell plugins](references/shell-plugins.md) |
 | First Gateway, Mac installation/enrollment, PWA, optional integrations | [Setup](references/setup.md) |
 | Update CLI, helper, Skill, Gateway, Executor, or PWA | [Update](references/update.md) |
 | Human-selected credential copy and consumer cutover | [Migration](references/migration.md) |
-| Trust boundaries, remembered application approval, Passkeys, Lock mode | [Common](references/common.md) |
+| Trust boundaries, application identity, Passkeys, Lock mode | [Common](references/common.md) |
 
 ## Authority boundaries
 

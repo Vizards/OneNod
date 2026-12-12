@@ -12,6 +12,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 import uuid
 
 ROOT = Path.home() / "Library/Application Support"
@@ -50,27 +51,224 @@ def browser(message):
     return receive(sys.stdin.buffer)
 
 
+def classify_may_error(stderr_bytes, default_reason):
+    lowered = stderr_bytes.lower()
+    for marker in ("denied", "rejected", "revoked", "locked", "expired", "timeout", "cancelled"):
+        if marker.encode() in lowered:
+            return "onenod_" + marker
+    return default_reason
+
+
 def read_field(ref):
     # CLI progress and diagnostics stay outside both the Chrome and agent channels.
     result = subprocess.run([str(MAY), "read", "--no-newline", ref],
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE)
     if result.returncode:
-        reason = "onenod_read_failed"
-        for marker in ("denied", "revoked", "locked", "expired", "timeout"):
-            if marker.encode() in result.stderr.lower():
-                reason = "onenod_" + marker
-                break
-        raise ValueError(reason)
+        raise ValueError(classify_may_error(result.stderr, "onenod_read_failed"))
     return result.stdout.decode("utf-8")
+
+
+def caller_disconnected(conn):
+    return bool(select.select([conn], [], [], 0)[0] and not conn.recv(1, socket.MSG_PEEK))
+
+
+def read_remaining_events(stdout_fd, initial_buf, timeout_sec):
+    buf = bytearray(initial_buf)
+    events = []
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        while b"\n" in buf:
+            line, _, rest = buf.partition(b"\n")
+            buf = bytearray(rest)
+            if line.strip():
+                with contextlib.suppress(ValueError, UnicodeDecodeError):
+                    events.append(json.loads(line.decode("utf-8")))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        readable, _, _ = select.select([stdout_fd], [], [], remaining)
+        if not readable:
+            break
+        chunk = os.read(stdout_fd, 4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return events
+
+
+def transact_click(conn, transport, req):
+    selector = req.get("selector")
+    checkboxes = req.get("checkboxes") or []
+    inputs = req.get("inputs") or []
+    if not isinstance(selector, str) or not selector.strip():
+        return {"status": "bad_request"}
+    if not isinstance(checkboxes, list) or not all(isinstance(c, str) and c.strip() for c in checkboxes):
+        return {"status": "bad_request"}
+    if not isinstance(inputs, list) or not all(
+        isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str) and pair[0].strip()
+        and isinstance(pair[1], str) for pair in inputs
+    ):
+        return {"status": "bad_request"}
+
+    job = str(uuid.uuid4())
+    prepare_req = {
+        "op": "prepare_action",
+        "id": job,
+        "tab": req["tab"],
+        "frame": req.get("frame"),
+        "selector": selector,
+        "checkboxes": checkboxes,
+        "inputs": inputs,
+    }
+    if req.get("match_token"):
+        prepare_req["match_token"] = req["match_token"]
+    elif req.get("url"):
+        prepare_req["url"] = req["url"]
+    else:
+        return {"status": "bad_request"}
+
+    ready = browser(prepare_req)
+    if ready.get("status") != "ready":
+        return ready
+
+    target = ready.get("target")
+    if not isinstance(target, dict):
+        browser({"op": "cancel"})
+        return {"status": "browser_operation_failed"}
+
+    proc = subprocess.Popen(
+        [str(MAY), "system-auth", "browser-approve"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    dispatched = False
+    request_id = None
+    authorized_until = None
+    try:
+        proc.stdin.write((json.dumps(target, separators=(",", ":")) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+
+        stdout_fd = proc.stdout.fileno()
+        buf = bytearray()
+        approved = False
+        while not approved:
+            while b"\n" in buf:
+                line, _, rest = buf.partition(b"\n")
+                buf = bytearray(rest)
+                if not line.strip():
+                    continue
+                ev = json.loads(line.decode("utf-8"))
+                kind = ev.get("event")
+                if kind == "pending":
+                    request_id = ev.get("request_id")
+                    emit(transport, {
+                        "progress": "waiting_approval",
+                        "request_id": request_id,
+                        "code": ev.get("code"),
+                    })
+                elif kind == "approved":
+                    request_id = ev.get("request_id") or request_id
+                    authorized_until = ev.get("authorized_until")
+                    approved = True
+                    break
+            if approved:
+                break
+            readable, _, _ = select.select([stdout_fd, conn], [], [])
+            if conn in readable and caller_disconnected(conn):
+                with contextlib.suppress(BrokenPipeError, OSError):
+                    proc.stdin.write(b'{"outcome":"cancelled"}\n')
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=5)
+                return {"status": "caller_disconnected", **({"request_id": request_id} if request_id else {})}
+            if stdout_fd in readable:
+                chunk = os.read(stdout_fd, 4096)
+                if not chunk:
+                    stderr_bytes = proc.stderr.read()
+                    proc.wait(timeout=5)
+                    reason = classify_may_error(stderr_bytes, "onenod_approval_failed")
+                    return {"status": reason, **({"request_id": request_id} if request_id else {})}
+                buf.extend(chunk)
+
+        if caller_disconnected(conn):
+            # Request is already claimed (`executing`) on Gateway; report explicit failed-before-action.
+            with contextlib.suppress(BrokenPipeError, OSError):
+                proc.stdin.write(b'{"outcome":"failed","detail":"caller_disconnected_before_action"}\n')
+                proc.stdin.flush()
+                proc.stdin.close()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=5)
+            return {"status": "caller_disconnected", **({"request_id": request_id} if request_id else {})}
+
+        dispatched = True
+        result = browser({
+            "op": "apply_action",
+            "id": job,
+            "authorized_until": authorized_until,
+        })
+        action_status = result.get("status", "action_failed")
+        receipt = (
+            {"outcome": "completed"}
+            if action_status == "action_dispatched"
+            else {"outcome": "failed", "detail": str(action_status)[:120]}
+        )
+        receipt_sent = False
+        try:
+            proc.stdin.write((json.dumps(receipt, separators=(",", ":")) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+            proc.stdin.close()
+            receipt_sent = True
+        except (BrokenPipeError, OSError):
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+
+        tail_events = read_remaining_events(stdout_fd, buf, 15.0)
+        rc = None
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            rc = proc.wait(timeout=5)
+
+        confirmed = receipt_sent and any(
+            ev.get("event") == "finished" and (not request_id or ev.get("request_id") == request_id)
+            for ev in tail_events
+        ) and (rc == 0 if action_status == "action_dispatched" else rc is not None)
+
+        if action_status == "action_dispatched" and not confirmed:
+            return {
+                "status": "action_dispatched_receipt_unconfirmed",
+                "tab": req["tab"],
+                **({"request_id": request_id} if request_id else {}),
+            }
+        return {
+            "status": action_status,
+            "tab": req["tab"],
+            **({"request_id": request_id} if request_id else {}),
+        }
+    finally:
+        if not dispatched:
+            with contextlib.suppress(Exception):
+                browser({"op": "cancel"})
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=3)
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=2)
 
 
 def transact(conn, transport, req):
     action = req["op"]
-    if action == "locate":
+    if action in ("locate", "verify", "inspect"):
         return browser(req)
-    if action == "verify":
-        return browser(req)
+    if action == "click":
+        return transact_click(conn, transport, req)
     if action != "fill":
         return {"status": "bad_request"}
     pairs = req["fields"]
@@ -89,7 +287,7 @@ def transact(conn, transport, req):
             emit(transport, {"progress": "requesting_field", "index": index})
             values.append(read_field(ref))
         # A caller that left during approval no longer has a live fill operation.
-        if select.select([conn], [], [], 0)[0] and not conn.recv(1, socket.MSG_PEEK):
+        if caller_disconnected(conn):
             return {"status": "caller_disconnected"}
         result = browser({"op": "apply", "id": job, "values": values})
         return {"status": result["status"], "tab": req["tab"]}
@@ -117,8 +315,10 @@ def native():
                         result = transact(conn, stream, req)
                     except ValueError as exc:
                         safe = str(exc)
-                        if safe not in {"message_too_large","onenod_denied","onenod_revoked",
-                                        "onenod_locked","onenod_expired","onenod_timeout","onenod_read_failed"}:
+                        if safe not in {"message_too_large","onenod_denied","onenod_rejected",
+                                        "onenod_revoked","onenod_locked","onenod_expired",
+                                        "onenod_timeout","onenod_cancelled","onenod_read_failed",
+                                        "onenod_approval_failed"}:
                             safe = "invalid_request"
                         result = {"status": safe}
                     except (EOFError, OSError, KeyError, TypeError):
@@ -161,46 +361,132 @@ def install(browser_name, user_data_dir):
     return {"status": "host_registered", "browser": browser_name}
 
 
+def locate_targets(url, url_prefix, tab, session):
+    matches = []
+    sessions = 0
+    req = {"op": "locate", "tab": tab}
+    if url_prefix:
+        req["url_prefix"] = url_prefix
+    else:
+        req["url"] = url
+    for path in sorted(RUN.glob("*.sock")):
+        if session is not None and path.stem != str(session):
+            continue
+        try:
+            answer = call(path, req)
+        except (FileNotFoundError, ConnectionRefusedError):
+            continue
+        sessions += 1
+        details = answer.get("details")
+        if isinstance(details, list) and details:
+            for item in details:
+                matches.append({
+                    "sock": path,
+                    "tab": item["id"],
+                    "match_token": item.get("match_token"),
+                    "origin": item.get("origin") or "",
+                    "path": item.get("path") or "",
+                    "title": item.get("title") or "",
+                })
+        else:
+            for tab_id in answer.get("tabs", []):
+                matches.append({
+                    "sock": path,
+                    "tab": tab_id,
+                    "match_token": None,
+                    "origin": "",
+                    "path": "",
+                    "title": "",
+                })
+    return matches, sessions
+
+
+def format_targets(matches):
+    targets = []
+    for item in matches:
+        entry = {"session": int(item["sock"].stem), "tab": item["tab"]}
+        if item["origin"]:
+            entry["origin"] = item["origin"]
+        if item["path"]:
+            entry["path"] = item["path"]
+        if item["title"]:
+            entry["title"] = item["title"]
+        targets.append(entry)
+    return targets
+
+
 def cli():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="action", required=True)
     installer = sub.add_parser("install-host")
     installer.add_argument("--browser", choices=BROWSERS, default="chrome")
     installer.add_argument("--user-data-dir", help="Use the same custom data directory as the test browser")
-    for name in ("fill", "probe", "verify"):
+    for name in ("fill", "probe", "verify", "click"):
         cmd = sub.add_parser(name)
-        cmd.add_argument("--url", required=True)
+        if name in ("probe", "click"):
+            url_group = cmd.add_mutually_exclusive_group(required=True)
+            url_group.add_argument("--url", help="Exact tab URL")
+            url_group.add_argument("--url-prefix", help="URL prefix to match open tabs")
+        else:
+            cmd.add_argument("--url", required=True)
         cmd.add_argument("--tab", type=int)
         cmd.add_argument("--session", type=int, help="Native host PID to select a browser/profile")
+        if name == "probe":
+            cmd.add_argument("--inspect", action="store_true",
+                             help="Read-only inspection of visible buttons, checkboxes, and inputs on a unique matching tab")
+            cmd.add_argument("--frame-url", help="Exact URL of the iframe to inspect")
         if name == "fill":
             cmd.add_argument("--field", nargs=2, metavar=("CSS", "OP_REFERENCE"), action="append", required=True)
             cmd.add_argument("--frame-url", help="Exact URL of the iframe containing the fields")
             cmd.add_argument("--submit", metavar="CSS", help="Click this control after filling")
+        if name == "click":
+            cmd.add_argument("--selector", metavar="CSS", required=True, help="Clickable element selector")
+            cmd.add_argument("--checkbox", metavar="CSS", action="append", default=[],
+                             help="Checkbox selector to ensure checked before clicking")
+            cmd.add_argument("--input", nargs=2, metavar=("CSS", "VALUE"), action="append", default=[],
+                             help="Non-secret text input (e.g. device-flow code) to fill before clicking; rejects password inputs")
+            cmd.add_argument("--frame-url", help="Exact URL of the iframe containing the action")
         if name == "verify":
             cmd.add_argument("--text", help="Check visible page text and return only a boolean status")
     args = parser.parse_args()
     if args.action == "install-host":
         return install(args.browser, args.user_data_dir)
-    matches = []
-    sessions = 0
-    for path in sorted(RUN.glob("*.sock")):
-        if args.session is not None and path.stem != str(args.session):
-            continue
-        try:
-            answer = call(path, {"op": "locate", "url": args.url, "tab": args.tab})
-        except (FileNotFoundError, ConnectionRefusedError):
-            continue
-        sessions += 1
-        matches.extend((path, tab) for tab in answer.get("tabs", []))
+    url = getattr(args, "url", None)
+    url_prefix = getattr(args, "url_prefix", None)
+    matches, sessions = locate_targets(url, url_prefix, args.tab, args.session)
     if not matches:
         return {"status": "no_matching_tab" if sessions else "no_extension_connected"}
-    if args.action == "probe" or len(matches) != 1:
-        return {"status": "matches" if args.action == "probe" else "ambiguous_target",
-                "targets": [{"session": int(path.stem), "tab": tab} for path, tab in matches]}
-    path, tab = matches[0]
+    if args.action == "probe" and not args.inspect:
+        return {"status": "matches", "targets": format_targets(matches)}
+    if len(matches) != 1:
+        return {"status": "ambiguous_target", "targets": format_targets(matches)}
+    target = matches[0]
+    path = target["sock"]
+    tab = target["tab"]
+    if args.action == "probe":
+        req = {"op": "inspect", "tab": tab, "frame": args.frame_url}
+        if target["match_token"]:
+            req["match_token"] = target["match_token"]
+        else:
+            req["url"] = url
+        return call(path, req)
     if args.action == "verify":
-        return call(path, {"op": "verify", "tab": tab, "url": args.url, "text": args.text})
-    return call(path, {"op": "fill", "tab": tab, "url": args.url, "fields": args.field,
+        return call(path, {"op": "verify", "tab": tab, "url": url, "text": args.text})
+    if args.action == "click":
+        req = {
+            "op": "click",
+            "tab": tab,
+            "frame": args.frame_url,
+            "selector": args.selector,
+            "checkboxes": args.checkbox,
+            "inputs": args.input,
+        }
+        if target["match_token"]:
+            req["match_token"] = target["match_token"]
+        else:
+            req["url"] = url
+        return call(path, req)
+    return call(path, {"op": "fill", "tab": tab, "url": url, "fields": args.field,
                        "frame": args.frame_url, "submit": args.submit})
 
 
@@ -215,4 +501,7 @@ if __name__ == "__main__":
         except (Exception, KeyboardInterrupt) as err:
             outcome = {"status": "command_failed", "kind": type(err).__name__}
         print(json.dumps(outcome), flush=True)
-        sys.exit(0 if outcome["status"] in {"host_registered","matches","verified","filled","submit_dispatched"} else 1)
+        sys.exit(0 if outcome["status"] in {
+            "host_registered", "matches", "inspected", "verified",
+            "filled", "submit_dispatched", "action_dispatched"
+        } else 1)

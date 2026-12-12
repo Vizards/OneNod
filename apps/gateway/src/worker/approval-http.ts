@@ -9,7 +9,6 @@ import {
   type ApprovalDecision,
   type ClientObservationRequest,
   type BeholderDiagnostic,
-  type SshAuthorizationDuration,
 } from "@onenod/protocol";
 
 import type {
@@ -40,74 +39,39 @@ export class GatewayHttpError extends Error {
 export async function readDecisionBody(
   request: Request,
 ): Promise<{
-  authorization_duration?: SshAuthorizationDuration;
   decision: ApprovalDecision;
 }> {
   const body = await readJsonObject<{
-    authorization_duration?: unknown;
     decision?: unknown;
   }>(request);
-  assertExactKeys(
-    body,
-    body.authorization_duration === undefined
-      ? ["decision"]
-      : ["authorization_duration", "decision"],
-  );
+  assertExactKeys(body, ["decision"]);
   return {
-    ...(body.authorization_duration === undefined
-      ? {}
-      : {
-          authorization_duration:
-            safeAuthorizationDuration(body.authorization_duration),
-        }),
     decision: safeDecision(body.decision),
   };
 }
 
 export async function readDecisionVerifyBody(
   request: Request,
-  options: { allowLegacyAuthorizationDuration?: boolean } = {},
 ): Promise<{
-  authorization_duration?: SshAuthorizationDuration;
   challenge_id: string;
   decision: ApprovalDecision;
   response: Record<string, unknown>;
 }> {
   const body = await readJsonObject<{
-    authorization_duration?: unknown;
     challenge_id?: unknown;
     decision?: unknown;
     response?: unknown;
   }>(request);
-  const legacyDurationPresent = body.authorization_duration !== undefined;
   assertExactKeys(body, [
-    ...(legacyDurationPresent && options?.allowLegacyAuthorizationDuration
-      ? ["authorization_duration"]
-      : []),
     "challenge_id",
     "decision",
     "response",
   ]);
   return {
-    ...(legacyDurationPresent
-      ? {
-          authorization_duration:
-            safeAuthorizationDuration(body.authorization_duration),
-        }
-      : {}),
     challenge_id: safeIdentifier(body.challenge_id, "challenge_id"),
     decision: safeDecision(body.decision),
     response: record(body.response),
   };
-}
-
-export function assertLegacyAuthorizationDurationMatches(
-  provided: SshAuthorizationDuration | undefined,
-  stored: SshAuthorizationDuration | undefined,
-): void {
-  if (provided !== undefined && provided !== stored) {
-    throw new GatewayHttpError("authorization_duration_mismatch", 400);
-  }
 }
 
 export async function readChallengeVerifyBody(request: Request): Promise<{
@@ -166,21 +130,6 @@ export async function readJsonObject<T extends object = Record<string, unknown>>
 export function safeDecision(value: unknown): ApprovalDecision {
   if (value !== "approve" && value !== "reject") {
     throw new GatewayHttpError("decision_invalid", 400);
-  }
-  return value;
-}
-
-export function safeAuthorizationDuration(
-  value: unknown,
-): SshAuthorizationDuration {
-  if (
-    value !== "until-lock" &&
-    value !== "until-agent-quits" &&
-    value !== "4-hours" &&
-    value !== "12-hours" &&
-    value !== "24-hours"
-  ) {
-    throw new GatewayHttpError("authorization_duration_invalid", 400);
   }
   return value;
 }

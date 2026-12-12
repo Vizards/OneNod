@@ -22,6 +22,7 @@ import {
   PASSKEY_USER_NAME,
 } from "../passkey-identity.js";
 import { ownedBytes } from "../shared/owned-bytes.js";
+import { interruptSystemChecks } from "./system-auth-check.js";
 import { bootstrapTokensMatch } from "./bootstrap-authorization.js";
 import {
   GatewayHttpError,
@@ -217,6 +218,7 @@ export class HumanAccess {
         now,
         now,
       );
+      affected.push(...interruptSystemChecks(this.sql));
       this.callbacks.audit("gateway_locked", undefined, session.credential_id);
     });
     for (const row of affected) {

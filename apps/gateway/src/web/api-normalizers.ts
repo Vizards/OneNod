@@ -4,12 +4,12 @@ import type {
   ApprovalStatus,
   RequestDetail,
   RequestSummary,
+  SystemAuthSummary,
 } from "@onenod/protocol";
 
 import type {
   HumanManagement,
   HumanState,
-  VerifiedApplicationIdentity,
 } from "./api-types.js";
 
 export function normalizeHumanState(value: unknown): HumanState {
@@ -31,8 +31,6 @@ export function normalizeHumanManagement(value: unknown): HumanManagement {
   const credentials = arrayField(record, "credentials");
   const devices = arrayField(record, "devices");
   const requesters = arrayField(record, "requesters");
-  const secretAuthorizations = arrayField(record, "secret_authorizations");
-  const sshAuthorizations = arrayField(record, "ssh_authorizations");
   return {
     credentials: credentials.map((entry) => {
       const item = asRecord(entry);
@@ -69,68 +67,6 @@ export function normalizeHumanManagement(value: unknown): HumanManagement {
       };
     }),
     serverTime: readRequiredString(record, "server_time"),
-    secretAuthorizations: secretAuthorizations.map((entry) => {
-      const item = asRecord(entry);
-      const duration = readRequiredString(item, "duration");
-      if (
-        duration !== "until-lock" &&
-        duration !== "4-hours" &&
-        duration !== "12-hours" &&
-        duration !== "24-hours"
-      ) {
-        throw new Error("The server returned an unknown secret authorization duration.");
-      }
-      const expiresAt = readString(item, "expires_at");
-      return {
-        application: readRequiredString(item, "client_application"),
-        applicationIdentity: readVerifiedApplicationIdentity(item.application_identity),
-        createdAt: readRequiredString(item, "created_at"),
-        duration,
-        ...(expiresAt ? { expiresAt } : {}),
-        fieldId: readRequiredString(item, "field_id"),
-        fieldLabel: readRequiredString(item, "field_label"),
-        fieldType: readRequiredString(item, "field_type"),
-        id: readRequiredString(item, "id"),
-        itemId: readRequiredString(item, "item_id"),
-        itemTitle: readRequiredString(item, "item_title"),
-        itemVersion: readRequiredNumber(item, "item_version"),
-        requesterDeviceId: readRequiredString(item, "requester_device_id"),
-        useCount: readRequiredNumber(item, "use_count"),
-      };
-    }),
-    sshAuthorizations: sshAuthorizations.map((entry) => {
-      const item = asRecord(entry);
-      const scopeKind = readRequiredString(item, "scope_kind");
-      if (scopeKind !== "application") {
-        throw new Error("The server returned an unknown SSH authorization scope.");
-      }
-      const duration = readRequiredString(item, "duration");
-      if (
-        duration !== "until-lock" &&
-        duration !== "until-agent-quits" &&
-        duration !== "4-hours" &&
-        duration !== "12-hours" &&
-        duration !== "24-hours"
-      ) {
-        throw new Error("The server returned an unknown SSH authorization duration.");
-      }
-      const expiresAt = readString(item, "expires_at");
-      return {
-        application: readRequiredString(item, "client_application"),
-        applicationIdentity: readVerifiedApplicationIdentity(item.application_identity),
-        createdAt: readRequiredString(item, "created_at"),
-        duration,
-        ...(expiresAt ? { expiresAt } : {}),
-        fingerprint: readRequiredString(item, "fingerprint"),
-        id: readRequiredString(item, "id"),
-        itemId: readRequiredString(item, "item_id"),
-        itemTitle: readRequiredString(item, "item_title"),
-        itemVersion: readRequiredNumber(item, "item_version"),
-        requesterDeviceId: readRequiredString(item, "requester_device_id"),
-        scopeKind,
-        useCount: readRequiredNumber(item, "use_count"),
-      };
-    }),
   };
 }
 
@@ -141,18 +77,11 @@ export function normalizeRequestSummary(value: unknown): RequestSummary {
   if (source !== "process-ancestry" && source !== "unavailable") {
     throw new Error("The server returned an unknown client observation source.");
   }
+  const systemAuth = normalizeSystemAuthSummary(record.system_auth);
   return {
     action: readRequiredString(record, "action") as ApprovalAction,
     authorizationSource: readAuthorizationSource(record),
     applicationRecognition: readApplicationRecognition(record),
-    ...(isRecord(record.authorization_scope)
-      ? {
-          authorizationScope: {
-            kind: readAuthorizationScopeKind(record.authorization_scope),
-            resource: readAuthorizationResource(record.authorization_scope),
-          },
-        }
-      : {}),
     client: {
       ...normalizeBeholderDiagnostic(client.beholder_diagnostic),
       application: readRequiredString(client, "application"),
@@ -164,8 +93,58 @@ export function normalizeRequestSummary(value: unknown): RequestSummary {
     requestId: readRequiredString(record, "request_id"),
     requesterName: readRequiredString(record, "requester_name"),
     status: readRequiredString(record, "status") as ApprovalStatus,
+    ...(systemAuth ? { systemAuth } : {}),
     targetLabel: readRequiredString(record, "target_label"),
     verifiedVersion: readRequiredNumber(record, "verified_version"),
+  };
+}
+
+function normalizeSystemAuthSummary(value: unknown): SystemAuthSummary | undefined {
+  if (!isRecord(value)) return undefined;
+  const kind = readString(value, "kind");
+  if (kind !== "macos.dialog" && kind !== "macos.sudo" && kind !== "browser.action") {
+    return undefined;
+  }
+  const actionLabel = readString(value, "action_label");
+  const command = readString(value, "command");
+  const cwd = readString(value, "cwd");
+  const initiator = readString(value, "initiator");
+  const initiatorSigningId = readString(value, "initiator_signing_id");
+  const initiatorTeamId = readString(value, "initiator_team_id");
+  const initiatorVerified = readBoolean(value, "initiator_verified");
+  const inputsSummary = readString(value, "inputs_summary");
+  const oauthClient = readString(value, "oauth_client");
+  const oauthRedirectHost = readString(value, "oauth_redirect_host");
+  const oauthScopes = readString(value, "oauth_scopes");
+  const origin = readString(value, "origin");
+  const pageSummary = readString(value, "page_summary");
+  const pageTitle = readString(value, "page_title");
+  const path = readString(value, "path");
+  const reason = readString(value, "reason");
+  const scopeSummary = readString(value, "scope_summary");
+  const targetUser = readString(value, "target_user");
+  const vaultItemTitle = readString(value, "vault_item_title");
+  return {
+    ...(actionLabel ? { actionLabel } : {}),
+    ...(command ? { command } : {}),
+    ...(cwd ? { cwd } : {}),
+    ...(initiator ? { initiator } : {}),
+    ...(initiatorSigningId ? { initiatorSigningId } : {}),
+    ...(initiatorTeamId ? { initiatorTeamId } : {}),
+    ...(initiatorVerified !== undefined ? { initiatorVerified } : {}),
+    ...(inputsSummary ? { inputsSummary } : {}),
+    kind,
+    ...(oauthClient ? { oauthClient } : {}),
+    ...(oauthRedirectHost ? { oauthRedirectHost } : {}),
+    ...(oauthScopes ? { oauthScopes } : {}),
+    ...(origin ? { origin } : {}),
+    ...(pageSummary ? { pageSummary } : {}),
+    ...(pageTitle ? { pageTitle } : {}),
+    ...(path ? { path } : {}),
+    ...(reason ? { reason } : {}),
+    ...(scopeSummary ? { scopeSummary } : {}),
+    ...(targetUser ? { targetUser } : {}),
+    ...(vaultItemTitle ? { vaultItemTitle } : {}),
   };
 }
 
@@ -245,30 +224,6 @@ function readApplicationIdentity(value: unknown): ApplicationIdentity {
     signingIdentifier: readRequiredString(value, "signing_identifier"),
     ...(teamIdentifier ? { teamIdentifier } : {}),
   };
-}
-
-function readVerifiedApplicationIdentity(value: unknown): VerifiedApplicationIdentity {
-  const identity = readApplicationIdentity(value);
-  if (identity.assurance !== "verified-code-signature") {
-    throw new Error("The server returned an unverified remembered authorization.");
-  }
-  return identity;
-}
-
-function readAuthorizationScopeKind(value: Record<string, unknown>): "application" {
-  const kind = readRequiredString(value, "scope_kind");
-  if (kind !== "application") {
-    throw new Error("The server returned an unknown authorization scope.");
-  }
-  return kind;
-}
-
-function readAuthorizationResource(value: Record<string, unknown>): "secret" | "ssh" {
-  const resource = readRequiredString(value, "resource");
-  if (resource !== "secret" && resource !== "ssh") {
-    throw new Error("The server returned an unknown authorization resource.");
-  }
-  return resource;
 }
 
 function arrayField(record: Record<string, unknown>, key: string): unknown[] {

@@ -55,6 +55,9 @@ export class ApprovalRetention {
          UNION ALL
          SELECT MIN(authorized_until) AS deadline FROM requests WHERE status = 'approved'
          UNION ALL
+         SELECT MIN(authorized_until) AS deadline
+           FROM requests WHERE status = 'executing' AND action IN ('system.auth.check', 'system.auth')
+         UNION ALL
          SELECT MIN(execution_started_at + ?) AS deadline
            FROM requests WHERE status = 'executing'
        )`,
@@ -112,9 +115,11 @@ export class ApprovalRetention {
       `SELECT id, action, status FROM requests
        WHERE (status = 'pending' AND expires_at <= ?)
           OR (status = 'approved' AND authorized_until <= ?)
+          OR (status = 'executing' AND action IN ('system.auth.check', 'system.auth') AND authorized_until <= ?)
           OR (status = 'executing' AND execution_started_at <= ?)
        ORDER BY COALESCE(execution_started_at, authorized_until, expires_at), id
        LIMIT ?`,
+      now,
       now,
       now,
       now - EXECUTION_STALE_MS,
@@ -149,7 +154,11 @@ export class ApprovalRetention {
       }
     });
     for (const row of dueRequests) {
-      if (row.status !== "executing" || row.action === "secret.read" || row.action === "ssh.sign") {
+      if (
+        row.status !== "executing" || row.action === "secret.read" ||
+        row.action === "ssh.sign" || row.action === "system.auth.check" ||
+        row.action === "system.auth"
+      ) {
         this.callbacks.recordTerminalActivity(row.id);
       }
       this.callbacks.broadcastHumanEvent("request.changed", row.id);

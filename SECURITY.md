@@ -63,6 +63,76 @@ a process can alter the file or invoke the CLI. Local 1Password authorization
 remains the protection on this path. Older releases do not understand the mode
 file and therefore use their normal Gateway behavior after a rollback.
 
+### One-time Mac checks
+
+`may system-auth check` exercises the approval channel without requesting a
+Vault item, command, account password, or administrator rights. Each check
+requires a fresh Passkey decision for a verified calling application. The check
+uses neither the Executor nor local fallback.
+
+The macOS CLI generates a temporary Secure Enclave P-256 key with
+device-only, when-unlocked access. It monitors console ownership and checks
+the caller again before using the challenge. The Gateway seals 32 random
+bytes to the request key using P-256 ECDH, HKDF-SHA256 and AES-256-GCM. The
+authenticated context includes the protocol version, request ID, requester
+ID, canonical request digest and sender key. The client returns an HMAC of
+that context under the random challenge. It has no interface for returning
+decrypted data.
+
+The signed requester and its polling capability can claim the encrypted
+challenge once. The Gateway records success only after checking the receipt
+within the original approval window. If a claim may have reached the client,
+a timeout, Gateway lock or requester revocation leaves the outcome unknown.
+A late receipt cannot restore the request.
+
+This verifies possession of the key for **one check**. The Gateway cannot
+independently attest how a requester created its key. A successful check
+does not authenticate the macOS user, prove permission to use a persistent
+key, approve another application's prompt or authorize a subsequent action.
+Never interpret it as an authentication token.
+
+### macOS system authentication and `sudo` (`system.auth`)
+
+`may system-auth` supports interactive, one-time Passkey approvals for macOS
+`LocalAuthentication` dialogs (`macos.dialog`) and `sudo` (`macos.sudo`)
+without exposing the Mac login password to Agents, the Gateway, or the
+Executor:
+
+- Each enrolled Mac holds its own non-exportable Secure Enclave P-256 key
+  (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`), persisted as an opaque
+  hardware key token in the login Keychain with an ACL restricted strictly to
+  the signed `OneNodSystemAuth.app` helper. Keys remain unusable before the
+  first login after boot, while allowing Passkey-approved `macos.sudo` to unseal
+  on a logged-in locked console session (`macos.dialog` continues to fail fast
+  whenever the screen is locked).
+- The 1Password `Agent` Vault stores only the device-sealed ciphertext envelope
+  (`onenod-system-auth-v1`) authenticated against the requester device ID,
+  hardware UUID, local UID/username, and key fingerprint. Other Macs, Agents,
+  the Gateway, and the Executor cannot decrypt it.
+- Every `system.auth` request requires a fresh interactive Passkey decision;
+  Beholder automated authority and manual local fallback are disabled for this
+  action. The Gateway keeps the request in `executing` after releasing the
+  ciphertext once and transitions to `consumed` or `error` only upon a
+  matching local receipt within the 30-second execution window; missing
+  receipts, Gateway lock, or requester revocation leave the outcome
+  `unknown` without automatic retry.
+- `OneNodSystemAuth.app` re-verifies active local console session state (and
+  unlocked screen + exact Apple-signed AX dialog liveness for `macos.dialog`,
+  or `/usr/bin/sudo` ancestor + pipe + logged-in console session for
+  `macos.sudo`, which permits unattended locked-screen execution after fresh
+  Passkey approval) immediately before decrypting in memory, writes directly to
+  the `AXSecureTextField` (never the clipboard) or `sudo` Askpass pipe, and
+  zeroes memory immediately.
+- OneNod-approved browser confirmations (`browser.action`, invoked via
+  `form-fill click` and `may system-auth browser-approve`) reuse the same
+  interactive Passkey approval and receipt lifecycle without accessing the
+  `Agent` Vault or Executor. The Chrome extension—not the calling agent—reads
+  the real `http:`/`https:` origin, path, document title, standard OAuth query
+  parameters, visible summary, and button label during preparation, rejects
+  `input[type=password]` for `--input`, re-verifies the exact tab, document,
+  URL, and locked DOM controls immediately before clicking, and reports the
+  execution receipt back to the Gateway.
+
 ### Optional Beholder authority
 
 When a deployment explicitly enables `BEHOLDER_AUTHORITY_MODE=dogfood-v1`, a
@@ -129,8 +199,10 @@ deployment confirmation. Its dogfooding limitations are explicit:
 - The opt-in agy adapter treats the full user message received by the native
   harness as intent evidence. A host that edits that message can influence
   the decision. Core checks the process lifetime, explicit turn and shell
-  tool for standalone and embedded agy. A vendor signature and configured
-  build pin supply additional evidence for production signing. It freezes
+  tool for standalone and embedded agy. Core verifies the vendor code signature
+  and signing identifier under the configured runtime path or directory prefix
+  (accepting updated signed releases without re-pinning), and enforces an exact
+  build `CDHash` pin when explicitly configured. It freezes
   visible messages and native tool calls and results at the shell invocation.
   Raw JSONL size does not gate review. A protected prompt hook can start
   observation mid-session at a corroborated user turn. Earlier unobserved
@@ -146,8 +218,10 @@ deployment confirmation. Its dogfooding limitations are explicit:
   model can return an incorrect decision or an invalid response. Interactive
   approval handles missing evidence and invalid responses.
 - The opt-in Claude Code adapter uses the same trust boundary for the CLI
-  and hosts that run a signed Claude executable. Core pins each build and
-  pairs each native user submission with the matching primary transcript
+  and hosts that run a signed Claude executable. Core verifies the vendor code
+  signature and signing identifier under the configured runtime path or
+  directory prefix (enforcing an exact `CDHash` pin when explicitly specified)
+  and pairs each native user submission with the matching primary transcript
   message. Intent includes the full text Claude received from the host.
   A protected Bash hook supplies the pending tool ID and arguments. The
   model can retrieve visible assistant replies and completed tool exchanges

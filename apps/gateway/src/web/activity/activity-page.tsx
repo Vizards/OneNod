@@ -24,6 +24,11 @@ export function ActivityPage() {
     queryKey: ["requests", "activity"],
     queryFn: ({ pageParam }) => getRequests(pageParam),
     getNextPageParam: (page) => page.nextCursor,
+    // The receipt can arrive after the phone loses its event stream.
+    refetchInterval: (query) => query.state.data?.pages[0]?.requests.some(
+      (request) => (request.action === "system.auth.check" || request.action === "system.auth") &&
+        (request.status === "pending" || request.status === "approved" || request.status === "checking"),
+    ) ? 5_000 : false,
   });
   useSessionExpiryRecovery(requests.error);
   const activity = requests.data?.pages.flatMap((page) => page.requests) ?? [];
@@ -104,9 +109,25 @@ function ActivityCard({ request }: { request: RequestSummary }) {
           {formatDateTime(request.createdAt)}
         </time>
       </div>
-      <div className="border-t border-subtle px-5 pb-2">
-        <BeholderReviewLink request={request} showReason={false} />
-      </div>
+      {request.action === "system.auth.check" || request.action === "system.auth" ? (
+        status === "unknown" ? (
+          <p className="border-t border-subtle px-5 py-3 text-sm text-secondary">
+            No confirmed result from this Mac. This request will not run again.
+          </p>
+        ) : request.action === "system.auth" && request.systemAuth ? (
+          <div className="border-t border-subtle px-5 py-3 text-xs text-secondary [overflow-wrap:anywhere]">
+            {request.systemAuth.kind === "macos.sudo"
+              ? `sudo${request.systemAuth.targetUser ? ` (${request.systemAuth.targetUser})` : ""}: ${request.systemAuth.command ?? ""}`
+              : request.systemAuth.kind === "browser.action"
+                ? `${request.systemAuth.origin ?? ""}${request.systemAuth.path ?? ""} · ${request.systemAuth.actionLabel ?? ""}`
+                : `${request.systemAuth.initiator ?? "macOS dialog"}: ${request.systemAuth.reason ?? ""}`}
+          </div>
+        ) : null
+      ) : (
+        <div className="border-t border-subtle px-5 pb-2">
+          <BeholderReviewLink request={request} showReason={false} />
+        </div>
+      )}
     </li>
   );
 }
