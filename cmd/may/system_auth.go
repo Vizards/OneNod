@@ -799,18 +799,24 @@ func runSystemAuthSudo(args []string, config cliConfig, deps dependencies) error
 		return err
 	}
 	_ = os.Chmod(sockPath, 0o600)
+	defer ln.Close()
 	envelopeBytes := []byte(*consumed.Value + "\n")
+	// Serve the sealed ciphertext at most twice within the single 30s approval window:
+	// once for `/usr/bin/sudo -k -A -v` pre-validation and once for `/usr/bin/sudo -k -A <cmd>`
+	// (needed in non-TTY sessions where macOS sudo does not share timestamps across invocations).
 	go func() {
 		defer ln.Close()
 		if ul, ok := ln.(*net.UnixListener); ok {
 			_ = ul.SetDeadline(deadline)
 		}
-		conn, acceptErr := ln.Accept()
-		if acceptErr != nil {
-			return
+		for i := 0; i < 2; i++ {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			_, _ = conn.Write(envelopeBytes)
+			_ = conn.Close()
 		}
-		_, _ = conn.Write(envelopeBytes)
-		_ = conn.Close()
 	}()
 
 	wrapper := filepath.Join(tmpDir, "askpass.sh")
@@ -839,9 +845,9 @@ func runSystemAuthSudo(args []string, config cliConfig, deps dependencies) error
 	validateCmd.Stderr = deps.stderr
 	validateCmd.Env = append(os.Environ(), "SUDO_ASKPASS="+wrapper)
 	validateErr := validateCmd.Run()
-	_ = ln.Close()
 
 	if validateErr != nil {
+		_ = ln.Close()
 		if postErr := client.doCapabilityJSON(execCtx, http.MethodPost, path+"/system-auth-result",
 			systemAuthResultRequest{Outcome: "failed", Detail: "sudo_auth_failed"}, nil, created.PollToken); postErr != nil {
 			fmt.Fprintf(deps.stderr, "warning: sudo authentication failed and Gateway receipt could not be confirmed (%s): %v\n", code, postErr)
@@ -858,17 +864,20 @@ func runSystemAuthSudo(args []string, config cliConfig, deps dependencies) error
 		fmt.Fprintf(deps.stderr, "warning: sudo authenticated, but Gateway receipt could not be confirmed (%s); check Activity before retrying: %v\n", code, postErr)
 	}
 
-	execArgs := append([]string{"-n"}, stripLeadingSudoResetFlags(sudoArgs)...)
+	execArgs := append([]string{"-k", "-A"}, stripLeadingSudoResetFlags(sudoArgs)...)
 	cmd := exec.Command("/usr/bin/sudo", execArgs...)
 	cmd.Stdin = deps.stdin
 	cmd.Stdout = deps.stdout
 	cmd.Stderr = deps.stderr
-	if err := cmd.Run(); err != nil {
+	cmd.Env = append(os.Environ(), "SUDO_ASKPASS="+wrapper)
+	runErr := cmd.Run()
+	_ = ln.Close()
+	if runErr != nil {
 		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
+		if errors.As(runErr, &exitErr) {
 			return shellPluginProcessExitError{code: exitErr.ExitCode()}
 		}
-		return err
+		return runErr
 	}
 	return nil
 }
