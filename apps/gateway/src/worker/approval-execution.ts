@@ -273,6 +273,55 @@ export class ApprovalExecution {
       throw error;
     }
 
+    // Re-verify live authorization state after awaiting Executor so Lock/revocation/expiry
+    // during the remote read cannot release the sealed envelope.
+    const stillValid = this.ctx.storage.transactionSync(() => {
+      if (this.human.gatewayRuntimeState().locked) return false;
+      const requesterRow = this.rows<{ revoked_at: number | null }>(
+        `SELECT revoked_at FROM requesters WHERE device_id = ? LIMIT 1`,
+        requester.deviceId,
+      )[0];
+      if (!requesterRow || requesterRow.revoked_at !== null) return false;
+      const live = this.rows<{ status: string; authorized_until: number | null }>(
+        `SELECT status, authorized_until FROM requests WHERE id = ? LIMIT 1`,
+        row.id,
+      )[0];
+      return Boolean(
+        live &&
+          live.status === "executing" &&
+          (live.authorized_until ?? 0) > Date.now(),
+      );
+    });
+    if (!stillValid) {
+      throw new GatewayHttpError("authorization_not_consumable", 409);
+    }
+
+    // Ensure the released Vault value is a sealed system-auth envelope bound to this requester.
+    let validEnvelope = false;
+    try {
+      const parsed = JSON.parse(result.value) as Record<string, unknown>;
+      validEnvelope =
+        parsed !== null &&
+        typeof parsed === "object" &&
+        parsed.version === "onenod-system-auth-v1" &&
+        parsed.deviceID === requester.deviceId &&
+        typeof parsed.combinedCiphertextB64 === "string" &&
+        parsed.combinedCiphertextB64.length > 0;
+    } catch {
+      validEnvelope = false;
+    }
+    if (!validEnvelope) {
+      this.sql.exec(
+        `UPDATE requests SET status = 'error', error_code = 'system_auth_envelope_invalid', authorized_until = NULL
+         WHERE id = ? AND status = 'executing'`,
+        row.id,
+      );
+      this.requestStore.recordTerminalActivity(row.id);
+      this.callbacks.audit("request_execution_failed", row.id, "system_auth_envelope_invalid");
+      this.callbacks.broadcastHumanEvent("request.changed", row.id);
+      throw new GatewayHttpError("system_auth_envelope_invalid", 422);
+    }
+
     return json({
       ok: true,
       request_id: row.id,

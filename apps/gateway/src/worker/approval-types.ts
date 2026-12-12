@@ -130,6 +130,7 @@ export interface RequestActivityRow {
   expires_at: number;
   field_label: string;
   item_title: string;
+  operation_summary?: string | null;
   request_id: string;
   requester_name: string;
   status: string;

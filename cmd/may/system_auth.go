@@ -18,6 +18,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const systemAuthUsage = `usage: may [global flags] system-auth <subcommand> [options]
@@ -132,16 +133,33 @@ func systemAuthAppPath() (string, error) {
 	return filepath.Join(home, ".onenod", "system-auth", "OneNodSystemAuth.app"), nil
 }
 
+func verifySystemAuthApp(appPath string) error {
+	bin := filepath.Join(appPath, "Contents", "MacOS", "OneNodSystemAuth")
+	if _, err := os.Stat(bin); err != nil {
+		return fmt.Errorf("OneNodSystemAuth.app is not installed at %s (build it with scripts/macos/build-system-auth-app.sh)", appPath)
+	}
+	if out, err := exec.Command("/usr/bin/codesign", "--verify", "--deep", "--strict", appPath).CombinedOutput(); err != nil {
+		return fmt.Errorf("OneNodSystemAuth.app failed code signature verification: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	infoOut, err := exec.Command("/usr/bin/codesign", "-dv", appPath).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("inspect OneNodSystemAuth.app signature: %w", err)
+	}
+	if !strings.Contains(string(infoOut), "Identifier=dev.onenod.system-auth") {
+		return errors.New("OneNodSystemAuth.app has unexpected bundle signing identifier")
+	}
+	return nil
+}
+
 func systemAuthBinaryPath() (string, error) {
 	appPath, err := systemAuthAppPath()
 	if err != nil {
 		return "", err
 	}
-	bin := filepath.Join(appPath, "Contents", "MacOS", "OneNodSystemAuth")
-	if _, err := os.Stat(bin); err != nil {
-		return "", fmt.Errorf("OneNodSystemAuth.app is not installed at %s (build it with scripts/macos/build-system-auth-app.sh)", appPath)
+	if err := verifySystemAuthApp(appPath); err != nil {
+		return "", err
 	}
-	return bin, nil
+	return filepath.Join(appPath, "Contents", "MacOS", "OneNodSystemAuth"), nil
 }
 
 func runSystemAuthStatus(args []string, deps dependencies) error {
@@ -482,7 +500,9 @@ func runSystemAuthDialog(args []string, config cliConfig, deps dependencies) err
 	dialogCtx, cancelDialogWait := context.WithCancel(waitCtx)
 	defer cancelDialogWait()
 	dialogLostReason := ""
+	monitorDone := make(chan struct{})
 	go func() {
+		defer close(monitorDone)
 		for {
 			select {
 			case <-dialogCtx.Done():
@@ -529,10 +549,14 @@ func runSystemAuthDialog(args []string, config cliConfig, deps dependencies) err
 		}
 		return current.Status, nil
 	})
+	// Stop and wait for the dialog-lost monitor BEFORE reading the fill result or claiming,
+	// so it can never steal the single `filled` event from `events`.
+	cancelDialogWait()
+	<-monitorDone
+	if dialogLostReason != "" {
+		return fmt.Errorf("macOS dialog closed before approval (%s)", dialogLostReason)
+	}
 	if err != nil {
-		if dialogLostReason != "" {
-			return fmt.Errorf("macOS dialog closed before approval (%s)", dialogLostReason)
-		}
 		return err
 	}
 	if status != "approved" || !deadline.After(time.Now()) {
@@ -554,11 +578,12 @@ func runSystemAuthDialog(args []string, config cliConfig, deps dependencies) err
 		return errors.New("gateway returned empty sealed envelope")
 	}
 
-	// Deliver ciphertext to OneNodSystemAuth.app for SE unseal + AX fill
+	// Deliver ciphertext and approval deadline to OneNodSystemAuth.app for SE unseal + AX fill
 	cmdPayload, _ := json.Marshal(map[string]string{
-		"cmd":       "unseal_and_fill",
-		"device_id": credential.DeviceID,
-		"envelope":  *consumed.Value,
+		"authorized_until": deadline.Format(time.RFC3339Nano),
+		"cmd":              "unseal_and_fill",
+		"device_id":        credential.DeviceID,
+		"envelope":         *consumed.Value,
 	})
 	cmdPayload = append(cmdPayload, '\n')
 	if _, err := conn.Write(cmdPayload); err != nil {
@@ -572,9 +597,9 @@ func runSystemAuthDialog(args []string, config cliConfig, deps dependencies) err
 	select {
 	case ev, ok := <-events:
 		if !ok {
-			_ = client.doCapabilityJSON(execCtx, http.MethodPost, path+"/system-auth-result",
-				systemAuthResultRequest{Outcome: "failed", Detail: "helper_closed"}, nil, created.PollToken)
-			return errors.New("OneNodSystemAuth.app exited before reporting result")
+			// Helper exited after receiving unseal_and_fill; do NOT assert failure because
+			// submission may already have occurred. Leave Gateway outcome unknown.
+			return errors.New("OneNodSystemAuth.app exited before reporting result; outcome unknown — check Activity before retrying")
 		}
 		filled = ev
 	case <-execCtx.Done():
@@ -614,48 +639,212 @@ func runSystemAuthSudo(args []string, config cliConfig, deps dependencies) error
 	if len(sudoArgs) == 0 {
 		return errors.New("usage: may system-auth sudo [--item ID] -- <command...>")
 	}
-	if _, err := systemAuthBinaryPath(); err != nil {
-		return err
-	}
-	mayBin, err := os.Executable()
+	helperBin, err := systemAuthBinaryPath()
 	if err != nil {
 		return err
 	}
-	// Create a private temporary SUDO_ASKPASS wrapper invoking this may binary
+	sudoCmdLine, err := formatSudoCommand(sudoArgs)
+	if err != nil {
+		return err
+	}
+	targetUser := parseSudoTargetUserArgs(sudoArgs)
+	cwd, _ := os.Getwd()
+
+	credential, err := deps.keychain.Load()
+	if err != nil {
+		return err
+	}
+	manual, err := manualLocalFallbackForRequester(config.origin, credential)
+	if err != nil {
+		return err
+	}
+	if manual {
+		return errors.New("system-auth is unavailable in manual local fallback mode")
+	}
+	client, err := newAPIClient(config.origin, credential, deps.httpClient)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	vaultItem, fieldID, err := resolveSystemAuthVaultItem(ctx, client, *itemIDFlag, *fieldIDFlag, credential.DeviceID)
+	if err != nil {
+		return err
+	}
+
+	caller := callingApplicationContext(config, deps)
+	defer caller.Evidence.close()
+	idempotencyKey, err := newUUIDv7(time.Now())
+	if err != nil {
+		return err
+	}
+	reqBody := systemAuthCreateRequest{
+		Action:          "system.auth",
+		Client:          caller.Observation,
+		ExpectedVersion: vaultItem.Version,
+		FieldID:         fieldID,
+		IdempotencyKey:  idempotencyKey,
+		ItemID:          vaultItem.ItemID,
+		Target: systemAuthSudoTarget{
+			Command:    sudoCmdLine,
+			Cwd:        cwd,
+			Kind:       "macos.sudo",
+			TargetUser: targetUser,
+		},
+	}
+	var created requestStatusResponse
+	if err := client.doApplicationJSON(ctx, http.MethodPost, "/v1/requests", reqBody, &created, caller); err != nil {
+		return fmt.Errorf("create sudo system-auth request: %w", err)
+	}
+	path := "/v1/requests/" + created.RequestID
+	code := strings.ToUpper(created.RequestID[:8])
+	fmt.Fprintf(deps.stderr, "OneNod sudo %s (%s) is waiting for one Passkey approval.\n", code, sudoCmdLine)
+
+	cancelPending := true
+	defer func() {
+		if !cancelPending {
+			return
+		}
+		cancelCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = client.doCapabilityJSON(cancelCtx, http.MethodPost, path+"/system-auth-result",
+			systemAuthResultRequest{Outcome: "cancelled"}, nil, created.PollToken)
+	}()
+
+	waitCtx, endWait, err := approvalWaitContextFrom(ctx, created.ExpiresAt, config.timeout)
+	if err != nil {
+		return err
+	}
+	defer endWait()
+
+	var deadline time.Time
+	status, err := pollStatus(waitCtx, config.pollInterval, func() (string, error) {
+		var current requestStatusResponse
+		if err := client.doPollingJSON(waitCtx, path+"/status", created.PollToken, &current); err != nil {
+			return "", err
+		}
+		switch current.Status {
+		case "approved":
+			if current.AuthorizationSource != "pwa-interactive" {
+				return "", errors.New("sudo system-auth requires interactive Passkey approval")
+			}
+			until, parseErr := time.Parse(time.RFC3339Nano, current.AuthorizedUntil)
+			if parseErr != nil {
+				return "", errors.New("invalid approval deadline")
+			}
+			deadline = until
+		case "pending":
+		case "rejected", "expired", "error":
+			cancelPending = false
+		default:
+			return "", fmt.Errorf("unexpected status %q", current.Status)
+		}
+		return current.Status, nil
+	})
+	if err != nil {
+		return err
+	}
+	if status != "approved" || !deadline.After(time.Now()) {
+		return errors.New("sudo approval is no longer valid")
+	}
+
+	execCtx, endExec := context.WithDeadline(ctx, deadline)
+	defer endExec()
+	cancelPending = false
+	var consumed secretConsumeResponse
+	if err := client.doCapabilityJSON(execCtx, http.MethodPost, path+"/consume", consumeRequest{}, &consumed, created.PollToken); err != nil {
+		return fmt.Errorf("claim sudo envelope: %w", err)
+	}
+	if consumed.Value == nil || strings.TrimSpace(*consumed.Value) == "" {
+		_ = client.doCapabilityJSON(execCtx, http.MethodPost, path+"/system-auth-result",
+			systemAuthResultRequest{Outcome: "failed", Detail: "empty_envelope"}, nil, created.PollToken)
+		return errors.New("gateway returned empty sealed envelope")
+	}
+
+	// Serve the sealed ciphertext once over a private 0600 Unix socket to OneNodSystemAuth sudo-unseal
+	// invoked directly by `/usr/bin/sudo -k -A -v`, verifying password acceptance before running the target command.
 	tmpDir, err := os.MkdirTemp("", "onenod-sudo-askpass-*")
 	if err != nil {
+		_ = client.doCapabilityJSON(execCtx, http.MethodPost, path+"/system-auth-result",
+			systemAuthResultRequest{Outcome: "failed", Detail: "askpass_setup_failed"}, nil, created.PollToken)
 		return err
 	}
 	defer os.RemoveAll(tmpDir)
 	_ = os.Chmod(tmpDir, 0o700)
+
+	sockPath := filepath.Join(tmpDir, "envelope.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		_ = client.doCapabilityJSON(execCtx, http.MethodPost, path+"/system-auth-result",
+			systemAuthResultRequest{Outcome: "failed", Detail: "askpass_socket_failed"}, nil, created.PollToken)
+		return err
+	}
+	_ = os.Chmod(sockPath, 0o600)
+	envelopeBytes := []byte(*consumed.Value + "\n")
+	go func() {
+		defer ln.Close()
+		if ul, ok := ln.(*net.UnixListener); ok {
+			_ = ul.SetDeadline(deadline)
+		}
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		_, _ = conn.Write(envelopeBytes)
+		_ = conn.Close()
+	}()
+
 	wrapper := filepath.Join(tmpDir, "askpass.sh")
 	var script strings.Builder
 	script.WriteString("#!/bin/sh\nexec ")
-	script.WriteString(shellSingleQuote(mayBin))
-	if config.origin != "" {
-		script.WriteString(" --origin ")
-		script.WriteString(shellSingleQuote(config.origin))
-	}
-	script.WriteString(" system-auth sudo-askpass")
-	if *itemIDFlag != "" {
-		script.WriteString(" --item ")
-		script.WriteString(shellSingleQuote(*itemIDFlag))
-	}
-	if *fieldIDFlag != "" && *fieldIDFlag != defaultSystemAuthFieldID {
-		script.WriteString(" --field ")
-		script.WriteString(shellSingleQuote(*fieldIDFlag))
-	}
+	script.WriteString(shellSingleQuote(helperBin))
+	script.WriteString(" sudo-unseal --device-id ")
+	script.WriteString(shellSingleQuote(credential.DeviceID))
+	script.WriteString(" --authorized-until ")
+	script.WriteString(shellSingleQuote(deadline.Format(time.RFC3339Nano)))
+	script.WriteString(" --socket ")
+	script.WriteString(shellSingleQuote(sockPath))
 	script.WriteString("\n")
 	if err := os.WriteFile(wrapper, []byte(script.String()), 0o700); err != nil {
+		_ = ln.Close()
+		_ = client.doCapabilityJSON(execCtx, http.MethodPost, path+"/system-auth-result",
+			systemAuthResultRequest{Outcome: "failed", Detail: "askpass_wrapper_failed"}, nil, created.PollToken)
 		return err
 	}
 
-	cmdArgs := append([]string{"-A"}, sudoArgs...)
-	cmd := exec.Command("/usr/bin/sudo", cmdArgs...)
+	// Pre-validate authentication with `-k -A -v` so cached credentials can never bypass
+	// Passkey approval and Gateway receives `completed` only when sudo accepted the password.
+	validateCmd := exec.CommandContext(execCtx, "/usr/bin/sudo", "-k", "-A", "-v")
+	validateCmd.Stdin = nil
+	validateCmd.Stdout = deps.stderr
+	validateCmd.Stderr = deps.stderr
+	validateCmd.Env = append(os.Environ(), "SUDO_ASKPASS="+wrapper)
+	validateErr := validateCmd.Run()
+	_ = ln.Close()
+
+	if validateErr != nil {
+		if postErr := client.doCapabilityJSON(execCtx, http.MethodPost, path+"/system-auth-result",
+			systemAuthResultRequest{Outcome: "failed", Detail: "sudo_auth_failed"}, nil, created.PollToken); postErr != nil {
+			fmt.Fprintf(deps.stderr, "warning: sudo authentication failed and Gateway receipt could not be confirmed (%s): %v\n", code, postErr)
+		}
+		return fmt.Errorf("sudo authentication failed: %w", validateErr)
+	}
+	// Always clear the sudo timestamp after the approved command finishes so no cached credential persists.
+	defer func() {
+		_ = exec.Command("/usr/bin/sudo", "-K").Run()
+	}()
+
+	if postErr := client.doCapabilityJSON(execCtx, http.MethodPost, path+"/system-auth-result",
+		systemAuthResultRequest{Outcome: "completed"}, nil, created.PollToken); postErr != nil {
+		fmt.Fprintf(deps.stderr, "warning: sudo authenticated, but Gateway receipt could not be confirmed (%s); check Activity before retrying: %v\n", code, postErr)
+	}
+
+	execArgs := append([]string{"-n"}, stripLeadingSudoResetFlags(sudoArgs)...)
+	cmd := exec.Command("/usr/bin/sudo", execArgs...)
 	cmd.Stdin = deps.stdin
 	cmd.Stdout = deps.stdout
 	cmd.Stderr = deps.stderr
-	cmd.Env = append(os.Environ(), "SUDO_ASKPASS="+wrapper)
 	if err := cmd.Run(); err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
@@ -709,7 +898,10 @@ func runSystemAuthSudoAskpass(args []string, config cliConfig, deps dependencies
 	}
 
 	ppid := os.Getppid()
-	sudoCmdLine := inspectParentCommand(ppid)
+	sudoCmdLine, err := inspectParentCommand(ppid)
+	if err != nil {
+		return err
+	}
 	targetUser := parseSudoTargetUser(sudoCmdLine)
 	cwd, _ := os.Getwd()
 
@@ -808,7 +1000,13 @@ func runSystemAuthSudoAskpass(args []string, config cliConfig, deps dependencies
 
 	// Pipe ciphertext into OneNodSystemAuth sudo-unseal; stdout connects directly to sudo's askpass pipe
 	// so `may` never receives or buffers the decrypted password.
-	unsealCmd := exec.CommandContext(execCtx, helperBin, "sudo-unseal", "--device-id", credential.DeviceID)
+	unsealCmd := exec.CommandContext(
+		execCtx,
+		helperBin,
+		"sudo-unseal",
+		"--device-id", credential.DeviceID,
+		"--authorized-until", deadline.Format(time.RFC3339Nano),
+	)
 	unsealCmd.Stdin = strings.NewReader(*consumed.Value)
 	unsealCmd.Stdout = deps.stdout
 	unsealCmd.Stderr = deps.stderr
@@ -820,37 +1018,114 @@ func runSystemAuthSudoAskpass(args []string, config cliConfig, deps dependencies
 		outcome = "failed"
 		detail = "sudo_unseal_failed"
 	}
-	_ = client.doCapabilityJSON(execCtx, http.MethodPost, path+"/system-auth-result",
-		systemAuthResultRequest{Outcome: outcome, Detail: detail}, nil, created.PollToken)
+	if postErr := client.doCapabilityJSON(execCtx, http.MethodPost, path+"/system-auth-result",
+		systemAuthResultRequest{Outcome: outcome, Detail: detail}, nil, created.PollToken); postErr != nil {
+		fmt.Fprintf(deps.stderr, "warning: sudo askpass outcome could not be confirmed on Gateway (%s); check Activity before retrying: %v\n", code, postErr)
+	}
 	return unsealErr
 }
 
-func inspectParentCommand(ppid int) string {
+func formatSudoCommand(args []string) (string, error) {
+	parts := make([]string, 0, len(args)+1)
+	parts = append(parts, "sudo")
+	for _, a := range args {
+		if a == "" || strings.ContainsAny(a, " \t\n\r'\"\\") {
+			parts = append(parts, shellSingleQuote(a))
+		} else {
+			parts = append(parts, a)
+		}
+	}
+	full := strings.Join(parts, " ")
+	if utf8.RuneCountInString(full) > 512 {
+		return "", errors.New("sudo command exceeds 512-character approval display limit; shorten command or run via a script")
+	}
+	return full, nil
+}
+
+func inspectParentCommand(ppid int) (string, error) {
 	out, err := exec.Command("/bin/ps", "-p", fmt.Sprintf("%d", ppid), "-o", "command=").Output()
 	if err != nil {
-		return "sudo"
+		return "", fmt.Errorf("could not inspect parent sudo command: %w", err)
 	}
 	cmd := strings.TrimSpace(string(out))
 	if cmd == "" {
-		return "sudo"
+		return "", errors.New("parent sudo command is empty; refusing ambiguous approval")
 	}
-	if len(cmd) > 512 {
-		return cmd[:512]
+	if utf8.RuneCountInString(cmd) > 512 {
+		return "", errors.New("parent sudo command exceeds 512-character approval display limit")
 	}
-	return cmd
+	return cmd, nil
+}
+
+func isSudoValueFlag(flag string) bool {
+	switch flag {
+	case "-u", "--user", "-g", "--group", "-C", "--close-from", "-D", "--chdir",
+		"-h", "--host", "-p", "--prompt", "-r", "--role", "-t", "--type",
+		"-T", "--command-timeout", "-U", "--other-user", "-R", "--chroot":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseSudoTargetUserArgs(args []string) string {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" || !strings.HasPrefix(arg, "-") || arg == "-" {
+			break
+		}
+		if (arg == "-u" || arg == "--user") && i+1 < len(args) {
+			return args[i+1]
+		}
+		if strings.HasPrefix(arg, "--user=") {
+			return strings.TrimPrefix(arg, "--user=")
+		}
+		if strings.HasPrefix(arg, "-u") && len(arg) > 2 {
+			return arg[2:]
+		}
+		if isSudoValueFlag(arg) {
+			i++
+		}
+	}
+	return "root"
 }
 
 func parseSudoTargetUser(cmdLine string) string {
 	fields := strings.Fields(cmdLine)
-	for i := 0; i < len(fields); i++ {
-		if (fields[i] == "-u" || fields[i] == "--user") && i+1 < len(fields) {
-			return fields[i+1]
-		}
-		if strings.HasPrefix(fields[i], "--user=") {
-			return strings.TrimPrefix(fields[i], "--user=")
-		}
+	if len(fields) > 0 && (fields[0] == "sudo" || strings.HasSuffix(fields[0], "/sudo")) {
+		fields = fields[1:]
 	}
-	return "root"
+	return parseSudoTargetUserArgs(fields)
+}
+
+func stripLeadingSudoResetFlags(args []string) []string {
+	out := make([]string, 0, len(args))
+	inOptions := true
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if inOptions {
+			if arg == "--" {
+				inOptions = false
+				out = append(out, arg)
+				continue
+			}
+			if !strings.HasPrefix(arg, "-") || arg == "-" {
+				inOptions = false
+				out = append(out, arg)
+				continue
+			}
+			if arg == "-k" || arg == "-K" || arg == "--reset-timestamp" || arg == "--remove-timestamp" {
+				continue
+			}
+			if isSudoValueFlag(arg) && i+1 < len(args) {
+				out = append(out, arg, args[i+1])
+				i++
+				continue
+			}
+		}
+		out = append(out, arg)
+	}
+	return out
 }
 
 func emitJSONLine(w interface{ Write([]byte) (int, error) }, v any) {
@@ -1001,10 +1276,10 @@ func runSystemAuthBrowserApprove(args []string, config cliConfig, deps dependenc
 	})
 	close(approvalDone)
 	<-monitorDone
+	if callerDisconnected || preReceipt != nil {
+		return errors.New("browser action cancelled before approval")
+	}
 	if err != nil {
-		if callerDisconnected || preReceipt != nil {
-			return errors.New("browser action cancelled before approval")
-		}
 		return err
 	}
 	if status != "approved" || !deadline.After(time.Now()) {
@@ -1024,15 +1299,17 @@ func runSystemAuthBrowserApprove(args []string, config cliConfig, deps dependenc
 		"request_id":       created.RequestID,
 	})
 
-	// Wait for local execution receipt from stdin
+	// Wait for local execution receipt from stdin. If stdin closes or is malformed after
+	// `/consume` and emitting `approved`, leave Gateway outcome unknown rather than fabricating `failed`.
 	var receipt systemAuthResultRequest
 	select {
 	case line, ok := <-stdinLines:
 		if !ok {
-			receipt = systemAuthResultRequest{Outcome: "failed", Detail: "caller_disconnected"}
-		} else if err := json.Unmarshal([]byte(line), &receipt); err != nil ||
-			(receipt.Outcome != "completed" && receipt.Outcome != "failed" && receipt.Outcome != "cancelled") {
-			receipt = systemAuthResultRequest{Outcome: "failed", Detail: "invalid_receipt"}
+			return errors.New("browser action receipt missing; outcome unknown on Gateway — check Activity before retrying")
+		}
+		if err := json.Unmarshal([]byte(line), &receipt); err != nil ||
+			(receipt.Outcome != "completed" && receipt.Outcome != "failed") {
+			return errors.New("browser action receipt invalid; outcome unknown on Gateway — check Activity before retrying")
 		}
 	case <-execCtx.Done():
 		return errors.New("browser action receipt timed out; check Activity before retrying")

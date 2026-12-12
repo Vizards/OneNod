@@ -10,6 +10,7 @@ CERT_NAME="${1:-OneNod Local Code Signing}"
 OUT_DIR="${2:-$HOME/.onenod/local-codesign}"
 DAYS=3650
 
+umask 077
 mkdir -p "$OUT_DIR"
 chmod 700 "$OUT_DIR"
 
@@ -38,22 +39,36 @@ openssl req -x509 -newkey rsa:2048 -nodes \
   -days "$DAYS" \
   -config "$TMPDIR_WORK/ext.cnf" >/dev/null 2>&1
 
-P12_PASS="$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 24)"
+PASS_FILE="$TMPDIR_WORK/p12.pass"
+openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 24 > "$PASS_FILE"
+chmod 600 "$PASS_FILE"
+
 P12_FILE="$OUT_DIR/onenod-local-codesign.p12"
 CERT_FILE="$OUT_DIR/onenod-local-codesign.cer"
 
 openssl x509 -in "$TMPDIR_WORK/cert.pem" -outform DER -out "$CERT_FILE"
-openssl pkcs12 -export -legacy \
+
+# OpenSSL 3 defaults to AES-256-CBC PKCS#12 which older macOS security import rejects without -legacy;
+# macOS's built-in LibreSSL does not accept -legacy. Detect OpenSSL 3 explicitly.
+PKCS12_EXTRA_ARGS=()
+if openssl version 2>/dev/null | grep -q '^OpenSSL 3\.'; then
+  PKCS12_EXTRA_ARGS=(-legacy)
+fi
+
+openssl pkcs12 -export "${PKCS12_EXTRA_ARGS[@]}" \
   -inkey "$TMPDIR_WORK/key.pem" \
   -in "$TMPDIR_WORK/cert.pem" \
   -name "$CERT_NAME" \
-  -passout "pass:$P12_PASS" \
+  -passout "file:$PASS_FILE" \
   -out "$P12_FILE"
 
 chmod 600 "$P12_FILE" "$CERT_FILE"
 
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
-security import "$P12_FILE" -k "$KEYCHAIN" -P "$P12_PASS" -T /usr/bin/codesign -T /usr/bin/security
+# Pass the PKCS#12 passphrase to `security -i` over stdin so it never appears in process argv.
+P12_PASS="$(cat "$PASS_FILE")"
+printf 'import "%s" -k "%s" -P "%s" -T /usr/bin/codesign -T /usr/bin/security\n' \
+  "$P12_FILE" "$KEYCHAIN" "$P12_PASS" | security -i
 
 echo "Imported code-signing identity: $CERT_NAME"
 echo "Certificate DER: $CERT_FILE"

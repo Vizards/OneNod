@@ -366,9 +366,16 @@ function RequestCard({ now, request }: { now: number; request: RequestSummary })
             </code>
           </div>
           {request.systemAuth.kind === "macos.sudo" && request.systemAuth.command ? (
-            <pre className="overflow-x-auto rounded-control border border-subtle bg-background/70 px-2.5 py-2 font-mono text-xs leading-5 text-foreground whitespace-pre-wrap break-all">
-              {request.systemAuth.command}
-            </pre>
+            <>
+              <pre className="overflow-x-auto rounded-control border border-subtle bg-background/70 px-2.5 py-2 font-mono text-xs leading-5 text-foreground whitespace-pre-wrap break-all">
+                {request.systemAuth.command}
+              </pre>
+              {request.systemAuth.cwd ? (
+                <p className="font-mono text-xs text-secondary [overflow-wrap:anywhere]">
+                  Directory: {request.systemAuth.cwd}
+                </p>
+              ) : null}
+            </>
           ) : null}
           {request.systemAuth.kind === "browser.action" ? (
             <>
@@ -414,7 +421,7 @@ function RequestCard({ now, request }: { now: number; request: RequestSummary })
           ) : null}
           {request.systemAuth.initiatorSigningId ? (
             <p className="font-mono text-[11px] text-secondary [overflow-wrap:anywhere]">
-              {request.systemAuth.initiatorVerified ? "Verified signature" : "Unverified signature"}
+              {request.systemAuth.initiatorVerified ? "Verified signature" : "Observed process (unverified correlation)"}
               {request.systemAuth.initiatorTeamId ? ` · ${request.systemAuth.initiatorTeamId}` : ""}
               {` · ${request.systemAuth.initiatorSigningId}`}
             </p>

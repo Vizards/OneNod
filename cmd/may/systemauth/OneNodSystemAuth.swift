@@ -151,13 +151,6 @@ func loadSEKeyBlob() throws -> Data {
 }
 
 func saveSEKeyBlob(_ blob: Data) throws {
-    let delQuery: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: kKeychainService,
-        kSecAttrAccount as String: kKeychainAccount,
-    ]
-    SecItemDelete(delQuery as CFDictionary)
-
     var trustedSelf: SecTrustedApplication?
     let taStatus = SecTrustedApplicationCreateFromPath(nil, &trustedSelf)
     var accessRef: SecAccess?
@@ -199,8 +192,14 @@ func initOrLoadSEKey(createIfMissing: Bool) throws -> SecureEnclave.P256.KeyAgre
             throw KeyError.cryptoError("SecAccessControlCreateWithFlags failed")
         }
         let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: ac)
-        try saveSEKeyBlob(key.dataRepresentation)
-        return key
+        do {
+            try saveSEKeyBlob(key.dataRepresentation)
+            return key
+        } catch KeyError.keychainError("save", errSecDuplicateItem) {
+            // Another concurrent first-run instance created the device key first; load and use it.
+            let existingBlob = try loadSEKeyBlob()
+            return try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: existingBlob)
+        }
     }
 }
 
@@ -274,8 +273,8 @@ func unsealToData(
     guard env.version == kSealVersion else {
         throw KeyError.cryptoError("Unsupported envelope version: \(env.version)")
     }
-    if !expectedDeviceID.isEmpty && env.deviceID != expectedDeviceID {
-        throw KeyError.cryptoError("Requester device ID mismatch")
+    guard !expectedDeviceID.isEmpty, env.deviceID == expectedDeviceID else {
+        throw KeyError.cryptoError("Requester device ID mismatch or missing")
     }
     let host = hardwareUUID()
     guard env.hostUUID == host else {
@@ -342,6 +341,65 @@ func inspectPID(_ pid: Int32) -> CallerInfo {
     return CallerInfo(pid: pid, path: path, signingID: signingID, teamID: teamID, validSignature: valid)
 }
 
+func isVerifiedAppleLAUIAgent(pid: pid_t) -> Bool {
+    let attrs: [String: Any] = [kSecGuestAttributePid as String: NSNumber(value: pid)]
+    var code: SecCode?
+    guard SecCodeCopyGuestWithAttributes(nil, attrs as CFDictionary, [], &code) == errSecSuccess,
+          let secCode = code else {
+        return false
+    }
+    var req: SecRequirement?
+    let reqStr = "anchor apple and identifier \"\(kLAUIAgentBundleID)\"" as CFString
+    guard SecRequirementCreateWithString(reqStr, [], &req) == errSecSuccess,
+          let requirement = req else {
+        return false
+    }
+    return SecCodeCheckValidity(secCode, SecCSFlags(), requirement) == errSecSuccess
+}
+
+func parseAuthorizedUntil(_ raw: String?) -> Date? {
+    guard let raw = raw, !raw.isEmpty else { return nil }
+    let withFrac = ISO8601DateFormatter()
+    withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let d = withFrac.date(from: raw) { return d }
+    let plain = ISO8601DateFormatter()
+    plain.formatOptions = [.withInternetDateTime]
+    return plain.date(from: raw)
+}
+
+func isStdoutPipe() -> Bool {
+    var st = stat()
+    guard fstat(STDOUT_FILENO, &st) == 0 else { return false }
+    return (st.st_mode & S_IFMT) == S_IFIFO
+}
+
+func processPathForPID(_ pid: pid_t) -> String? {
+    var buf = [CChar](repeating: 0, count: 4096)
+    let len = proc_pidpath(pid, &buf, UInt32(buf.count))
+    return len > 0 ? String(cString: buf) : nil
+}
+
+func parentPIDOf(_ pid: pid_t) -> pid_t? {
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    let ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+    guard ret == size else { return nil }
+    return pid_t(info.pbi_ppid)
+}
+
+func hasTrustedSudoAncestor() -> Bool {
+    var cur = getppid()
+    for _ in 0..<2 {
+        if cur <= 1 { return false }
+        if processPathForPID(cur) == "/usr/bin/sudo" {
+            return true
+        }
+        guard let next = parentPIDOf(cur) else { return false }
+        cur = next
+    }
+    return false
+}
+
 // MARK: - Accessibility Helpers
 
 func axAttr<T>(_ el: AXUIElement, _ name: String) -> T? {
@@ -371,6 +429,12 @@ func axIsAlive(_ el: AXUIElement) -> Bool {
     return err == .success
 }
 
+func axIsConfirmedGone(_ el: AXUIElement) -> Bool {
+    var val: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &val)
+    return err == .invalidUIElement || err == .noValue || err == .attributeUnsupported
+}
+
 struct LADialogMatch {
     let uiAgentPID: pid_t
     let window: AXUIElement
@@ -383,6 +447,9 @@ struct LADialogMatch {
 func findLADialog() -> LADialogMatch? {
     let apps = NSRunningApplication.runningApplications(withBundleIdentifier: kLAUIAgentBundleID)
     for app in apps {
+        guard isVerifiedAppleLAUIAgent(pid: app.processIdentifier) else {
+            continue
+        }
         let appEl = AXUIElementCreateApplication(app.processIdentifier)
         let windows: [AXUIElement] = axAttr(appEl, kAXWindowsAttribute) ?? []
         for win in windows {
@@ -507,14 +574,6 @@ final class LACallerTracker {
     }
 }
 
-func inferScopeSummary(initiator: String, texts: [String]) -> String? {
-    let joined = ([initiator] + texts).joined(separator: " ")
-    if joined.lowercased().contains("authcenter") {
-        return "Authorizes the calling host application instance to use authcenter (up to 72 hours)."
-    }
-    return nil
-}
-
 // MARK: - Unix Domain Socket Helper
 
 func connectUnixSocket(path: String) throws -> Int32 {
@@ -631,7 +690,7 @@ func saveSealedEnvelopeToOneNod(mayBin: String, title: String, env: SealedEnvelo
     return outStr.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-final class SealWindowController: NSObject, NSApplicationDelegate {
+final class SealWindowController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let titleText: String
     let deviceID: String
     let mayBin: String
@@ -689,10 +748,16 @@ final class SealWindowController: NSObject, NSApplicationDelegate {
         content.addSubview(okBtn)
 
         window.contentView = content
+        window.delegate = self
         window.makeKeyAndOrderFront(nil)
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         window.makeFirstResponder(field)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        field.stringValue = ""
+        NSApp.terminate(nil)
     }
 
     @objc func onCancel() {
@@ -850,7 +915,7 @@ func cmdSealGUI(args: [String]) {
     }
 }
 
-func cmdDialogSession(args: [String]) {
+func cmdDialogSession(args: [String]) -> Int32 {
     var socketPath = ""
     var reasonContains: String? = nil
     var timeoutSec = 30.0
@@ -865,25 +930,25 @@ func cmdDialogSession(args: [String]) {
     }
     guard !socketPath.isEmpty else {
         logErr("Missing --socket <path>")
-        exit(2)
+        return 2
     }
     let fd: Int32
     do {
         fd = try connectUnixSocket(path: socketPath)
     } catch {
         logErr("Socket connect error: \(error)")
-        exit(1)
+        return 1
     }
     defer { close(fd) }
 
     guard AXIsProcessTrusted() else {
         sendSocketJSON(fd, ["event": "error", "error": "accessibility_permission_missing"])
-        exit(1)
+        return 1
     }
     let session0 = isUnlockedConsoleSession()
     guard session0.ok else {
         sendSocketJSON(fd, ["event": "error", "error": "console_session_locked"])
-        exit(1)
+        return 1
     }
 
     let tracker = LACallerTracker()
@@ -906,15 +971,19 @@ func cmdDialogSession(args: [String]) {
     }
     guard let dialog = matched else {
         sendSocketJSON(fd, ["event": "error", "error": "dialog_not_found"])
-        exit(1)
+        return 1
     }
 
     let caller = tracker.latestCaller()
     let initiator = dialog.title.isEmpty ? (caller?.signingID ?? "macOS") : dialog.title
-    let reasonText = dialog.staticTexts.count > 1
-        ? dialog.staticTexts.dropFirst().joined(separator: " ")
-        : (dialog.staticTexts.first ?? initiator)
-    let scopeSummary = inferScopeSummary(initiator: initiator, texts: dialog.staticTexts)
+    // Drop the first static text only when it duplicates the already-shown window title.
+    let effectiveTexts: [String]
+    if let first = dialog.staticTexts.first, first == dialog.title, dialog.staticTexts.count > 1 {
+        effectiveTexts = Array(dialog.staticTexts.dropFirst())
+    } else {
+        effectiveTexts = dialog.staticTexts
+    }
+    let reasonText = effectiveTexts.isEmpty ? initiator : effectiveTexts.joined(separator: " ")
 
     var observedEvent: [String: Any] = [
         "event": "dialog_observed",
@@ -922,10 +991,10 @@ func cmdDialogSession(args: [String]) {
         "reason": reasonText,
         "ui_agent_pid": Int(dialog.uiAgentPID)
     ]
-    if let s = scopeSummary { observedEvent["scope_summary"] = s }
     if let c = caller {
         observedEvent["caller_pid"] = Int(c.pid)
-        observedEvent["initiator_verified"] = c.validSignature
+        // Log stream PIDs are advisory observations without cryptographic binding to the AX window.
+        observedEvent["initiator_verified"] = false
         if let sid = c.signingID { observedEvent["initiator_signing_id"] = sid }
         if let tid = c.teamID { observedEvent["initiator_team_id"] = tid }
     }
@@ -941,9 +1010,9 @@ func cmdDialogSession(args: [String]) {
 
     while Date() < commandDeadline {
         let sess = isUnlockedConsoleSession()
-        if !sess.ok || !axIsAlive(dialog.window) || !axIsAlive(dialog.secureField) {
+        if !sess.ok || axIsConfirmedGone(dialog.window) || axIsConfirmedGone(dialog.secureField) {
             sendSocketJSON(fd, ["event": "dialog_lost", "reason": sess.ok ? "dialog_closed" : "session_locked"])
-            exit(0)
+            return 0
         }
         let n = read(fd, &readChunk, readChunk.count)
         if n > 0 {
@@ -953,25 +1022,32 @@ func cmdDialogSession(args: [String]) {
                 guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
                       let cmd = obj["cmd"] as? String else {
                     sendSocketJSON(fd, ["event": "error", "error": "invalid_command"])
-                    exit(1)
+                    return 1
                 }
                 if cmd == "cancel" {
-                    exit(0)
+                    return 0
                 }
                 if cmd == "unseal_and_fill" {
                     guard let envStr = obj["envelope"] as? String else {
                         sendSocketJSON(fd, ["event": "filled", "ok": false, "error": "missing_envelope"])
-                        exit(1)
+                        return 1
+                    }
+                    guard let authDeadline = parseAuthorizedUntil(obj["authorized_until"] as? String),
+                          Date() < authDeadline else {
+                        sendSocketJSON(fd, ["event": "filled", "ok": false, "error": "approval_expired"])
+                        return 1
                     }
                     let expectedDeviceID = obj["device_id"] as? String ?? ""
-                    // Final liveness & console session check immediately before decrypting
+                    // Final liveness, Apple UIAgent signature, deadline, and console session check before decrypting
                     let finalSession = isUnlockedConsoleSession()
                     guard finalSession.ok,
+                          Date() < authDeadline,
+                          isVerifiedAppleLAUIAgent(pid: dialog.uiAgentPID),
                           axIsAlive(dialog.window),
                           axIsAlive(dialog.secureField),
                           axIsSettable(dialog.secureField, kAXValueAttribute) else {
                         sendSocketJSON(fd, ["event": "filled", "ok": false, "error": "dialog_or_session_invalidated"])
-                        exit(1)
+                        return 1
                     }
                     do {
                         let envelope = try decodeEnvelopeString(envStr)
@@ -983,14 +1059,20 @@ func cmdDialogSession(args: [String]) {
                         }
                         defer { secretStr = "" }
 
+                        guard Date() < authDeadline, isVerifiedAppleLAUIAgent(pid: dialog.uiAgentPID) else {
+                            sendSocketJSON(fd, ["event": "filled", "ok": false, "error": "approval_expired"])
+                            return 1
+                        }
                         let setErr = AXUIElementSetAttributeValue(
                             dialog.secureField,
                             kAXValueAttribute as CFString,
                             secretStr as CFTypeRef
                         )
+                        secretStr = ""
+                        zeroData(&secretBytes)
                         guard setErr == .success else {
                             sendSocketJSON(fd, ["event": "filled", "ok": false, "error": "ax_set_failed_\(setErr.rawValue)"])
-                            exit(1)
+                            return 1
                         }
                         Thread.sleep(forTimeInterval: 0.08)
                         var submitErr: AXError = .failure
@@ -1002,7 +1084,7 @@ func cmdDialogSession(args: [String]) {
                         let closeDeadline = Date().addingTimeInterval(5.0)
                         var closed = false
                         while Date() < closeDeadline {
-                            if !axIsAlive(dialog.secureField) || !axIsAlive(dialog.window) {
+                            if axIsConfirmedGone(dialog.secureField) || axIsConfirmedGone(dialog.window) {
                                 closed = true
                                 break
                             }
@@ -1014,56 +1096,122 @@ func cmdDialogSession(args: [String]) {
                             "dialog_closed": closed,
                             "submit_ax_error": Int(submitErr.rawValue)
                         ])
-                        exit(submitErr == .success && closed ? 0 : 1)
+                        return submitErr == .success && closed ? 0 : 1
                     } catch {
                         sendSocketJSON(fd, ["event": "filled", "ok": false, "error": "\(error)"])
-                        exit(1)
+                        return 1
                     }
                 }
             }
         } else if n == 0 {
             // Peer closed connection
-            exit(0)
+            return 0
         } else if errno != EAGAIN && errno != EWOULDBLOCK {
-            exit(1)
+            return 1
         }
         Thread.sleep(forTimeInterval: 0.1)
     }
     sendSocketJSON(fd, ["event": "dialog_lost", "reason": "timeout"])
-    exit(1)
+    return 1
 }
 
-func cmdSudoUnseal(args: [String]) {
+func readEnvelopeFromSocket(path: String) throws -> String {
+    let fd = try connectUnixSocket(path: path)
+    defer { close(fd) }
+    var data = Data()
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while true {
+        let n = read(fd, &buf, buf.count)
+        if n > 0 {
+            data.append(buf, count: n)
+            if data.count > 65536 {
+                throw KeyError.cryptoError("envelope too large")
+            }
+        } else if n == 0 {
+            break
+        } else {
+            throw KeyError.cryptoError("socket read error: \(errno)")
+        }
+    }
+    guard let s = String(data: data, encoding: .utf8) else {
+        throw KeyError.cryptoError("invalid utf8 envelope")
+    }
+    return s
+}
+
+func cmdSudoUnseal(args: [String]) -> Int32 {
     var expectedDeviceID = ""
+    var authorizedUntilStr = ""
+    var socketPath = ""
     var i = 0
     while i < args.count {
-        if args[i] == "--device-id", i + 1 < args.count {
-            expectedDeviceID = args[i + 1]; i += 2
-        } else {
+        switch args[i] {
+        case "--device-id":
+            if i + 1 < args.count { expectedDeviceID = args[i + 1]; i += 2 } else { i += 1 }
+        case "--authorized-until":
+            if i + 1 < args.count { authorizedUntilStr = args[i + 1]; i += 2 } else { i += 1 }
+        case "--socket":
+            if i + 1 < args.count { socketPath = args[i + 1]; i += 2 } else { i += 1 }
+        default:
             i += 1
         }
+    }
+    guard !expectedDeviceID.isEmpty else {
+        logErr("Refusing sudo unseal: missing --device-id")
+        return 1
+    }
+    guard let deadline = parseAuthorizedUntil(authorizedUntilStr), Date() < deadline else {
+        logErr("Refusing sudo unseal: missing or expired --authorized-until")
+        return 1
+    }
+    guard isStdoutPipe() else {
+        logErr("Refusing sudo unseal: stdout must be a pipe")
+        return 1
+    }
+    guard hasTrustedSudoAncestor() else {
+        logErr("Refusing sudo unseal: must be invoked by /usr/bin/sudo")
+        return 1
     }
     let session = isUnlockedConsoleSession()
     guard session.ok else {
         logErr("Refusing sudo unseal: \(session.detail)")
-        exit(1)
+        return 1
     }
-    let rawData = FileHandle.standardInput.readDataToEndOfFile()
-    guard let rawStr = String(data: rawData, encoding: .utf8), !rawStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-        logErr("Empty sealed envelope on stdin")
-        exit(1)
+    let rawStr: String
+    if !socketPath.isEmpty {
+        do {
+            rawStr = try readEnvelopeFromSocket(path: socketPath)
+        } catch {
+            logErr("Failed reading envelope from socket: \(error)")
+            return 1
+        }
+    } else {
+        let rawData = FileHandle.standardInput.readDataToEndOfFile()
+        guard let decoded = String(data: rawData, encoding: .utf8) else {
+            logErr("Invalid UTF-8 envelope on stdin")
+            return 1
+        }
+        rawStr = decoded
+    }
+    guard !rawStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        logErr("Empty sealed envelope")
+        return 1
     }
     do {
+        guard Date() < deadline else {
+            logErr("Refusing sudo unseal: approval expired")
+            return 1
+        }
         let envelope = try decodeEnvelopeString(rawStr)
         let key = try initOrLoadSEKey(createIfMissing: false)
         var secretBytes = try unsealToData(envelope, expectedDeviceID: expectedDeviceID, using: key)
         defer { zeroData(&secretBytes) }
         FileHandle.standardOutput.write(secretBytes)
         FileHandle.standardOutput.write(Data([0x0A]))
-        exit(0)
+        return 0
     } catch {
         logErr("sudo-unseal failed: \(error)")
-        exit(1)
+        return 1
     }
 }
 
@@ -1083,9 +1231,9 @@ case "init-key":
 case "seal-gui":
     cmdSealGUI(args: rest)
 case "dialog-session":
-    cmdDialogSession(args: rest)
+    exit(cmdDialogSession(args: rest))
 case "sudo-unseal":
-    cmdSudoUnseal(args: rest)
+    exit(cmdSudoUnseal(args: rest))
 default:
     logErr("Unknown subcommand: \(cmd)")
     exit(2)

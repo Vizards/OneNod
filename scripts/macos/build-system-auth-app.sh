@@ -14,6 +14,17 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# Guard against accidentally wiping a plain directory when --out is misused.
+OUT_APP="${OUT_APP%/}"
+if [[ "$OUT_APP" != *.app ]]; then
+  echo "Refusing --out path that does not end with .app: $OUT_APP" >&2
+  exit 2
+fi
+if [[ -e "$OUT_APP" && ! -f "$OUT_APP/Contents/Info.plist" ]]; then
+  echo "Refusing to overwrite existing path without Contents/Info.plist: $OUT_APP" >&2
+  exit 2
+fi
+
 if [[ -z "$SIGN_ID" ]]; then
   if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"OneNod Local Code Signing"'; then
     SIGN_ID="OneNod Local Code Signing"
@@ -22,11 +33,14 @@ if [[ -z "$SIGN_ID" ]]; then
   fi
 fi
 
-mkdir -p "$(dirname "$OUT_APP")"
-rm -rf "$OUT_APP"
-mkdir -p "$OUT_APP/Contents/MacOS"
+PARENT_DIR="$(dirname "$OUT_APP")"
+mkdir -p "$PARENT_DIR"
+STAGE_DIR="$(mktemp -d "$PARENT_DIR/.onenod-system-auth-stage.XXXXXX")"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+STAGE_APP="$STAGE_DIR/$(basename "$OUT_APP")"
+mkdir -p "$STAGE_APP/Contents/MacOS"
 
-cat > "$OUT_APP/Contents/Info.plist" <<'PLIST'
+cat > "$STAGE_APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -60,15 +74,39 @@ swiftc -O \
   -framework CryptoKit \
   -framework IOKit \
   -framework Security \
-  "$SRC" -o "$OUT_APP/Contents/MacOS/OneNodSystemAuth"
+  "$SRC" -o "$STAGE_APP/Contents/MacOS/OneNodSystemAuth"
 
 if [[ "$SIGN_ID" == "-" ]]; then
-  codesign --force --sign "-" --identifier "dev.onenod.system-auth" "$OUT_APP"
+  codesign --force --sign "-" --identifier "dev.onenod.system-auth" "$STAGE_APP"
 else
-  codesign --force --sign "$SIGN_ID" --identifier "dev.onenod.system-auth" \
-    --requirements "=designated => identifier \"dev.onenod.system-auth\" and certificate leaf[subject.CN] = \"$SIGN_ID\"" \
-    "$OUT_APP"
+  # Bind designated requirement to the exact leaf certificate SHA-1 hash so a different
+  # self-signed key sharing the same Common Name cannot inherit Keychain ACL or TCC trust.
+  CERT_SHA1="$(security find-identity -v -p codesigning 2>/dev/null \
+    | awk -v id="\"$SIGN_ID\"" '$0 ~ id { print $2; exit }')"
+  if [[ -z "$CERT_SHA1" && "$SIGN_ID" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+    CERT_SHA1="$SIGN_ID"
+  fi
+  if [[ -z "$CERT_SHA1" ]]; then
+    echo "Could not resolve SHA-1 hash for code-signing identity: $SIGN_ID" >&2
+    exit 1
+  fi
+  codesign --force --sign "$CERT_SHA1" --identifier "dev.onenod.system-auth" \
+    --requirements "=designated => identifier \"dev.onenod.system-auth\" and certificate leaf = H\"$CERT_SHA1\"" \
+    "$STAGE_APP"
 fi
 
-codesign --verify --deep --strict "$OUT_APP"
+codesign --verify --deep --strict "$STAGE_APP"
+
+BACKUP_APP=""
+if [[ -e "$OUT_APP" ]]; then
+  BACKUP_APP="$STAGE_DIR/previous.app"
+  mv "$OUT_APP" "$BACKUP_APP"
+fi
+if ! mv "$STAGE_APP" "$OUT_APP"; then
+  if [[ -n "$BACKUP_APP" && -e "$BACKUP_APP" ]]; then
+    mv "$BACKUP_APP" "$OUT_APP" || true
+  fi
+  exit 1
+fi
+
 echo "Built and signed: $OUT_APP (identity: $SIGN_ID)"

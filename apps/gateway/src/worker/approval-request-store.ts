@@ -110,6 +110,7 @@ export class ApprovalRequestStore {
                 WHERE approved.principal_scheme = request_activity.application_principal_scheme
                   AND approved.principal_id = request_activity.application_principal_id
               ) AS application_approved_before,
+              operation_summary,
               error_code
        FROM request_activity WHERE request_id = ?`,
       requestId,
@@ -126,14 +127,18 @@ export class ApprovalRequestStore {
            authorization_source, beholder_evidence_id, beholder_key_id,
            application_assurance, application_principal_scheme,
            application_principal_id, application_signing_identifier,
-           application_team_identifier, application_signer_name, error_code)
+           application_team_identifier, application_signer_name,
+           operation_summary, error_code)
          SELECT id, action, status, created_at, ?, expires_at, decided_at,
                 consumed_at, item_title, field_label, expected_version,
                 requester_name, client_application, client_source, beholder_diagnostic,
                 authorization_source, beholder_evidence_id, beholder_key_id,
                 application_assurance, application_principal_scheme,
                 application_principal_id, application_signing_identifier,
-                application_team_identifier, application_signer_name, error_code
+                application_team_identifier, application_signer_name,
+                (SELECT o.operation_summary FROM request_operations o
+                 WHERE o.request_id = requests.id),
+                error_code
          FROM requests
          WHERE id = ? AND status IN ('rejected', 'expired', 'consumed', 'error')
          ON CONFLICT(request_id) DO UPDATE SET
@@ -151,6 +156,7 @@ export class ApprovalRequestStore {
            application_signing_identifier = excluded.application_signing_identifier,
            application_team_identifier = excluded.application_team_identifier,
            application_signer_name = excluded.application_signer_name,
+           operation_summary = COALESCE(excluded.operation_summary, request_activity.operation_summary),
            error_code = excluded.error_code`,
         Date.now(),
         requestId,

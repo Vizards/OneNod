@@ -4,6 +4,7 @@ import { projectApplicationRecognition } from "./approved-application-identities
 import {
   parseSystemAuthOperationSummary,
   systemAuthMetadataFacts,
+  systemAuthTargetLabel,
 } from "./system-auth.js";
 import type {
   EnrollmentRow,
@@ -84,16 +85,20 @@ export function projectHumanRequestSummary(row: RequestRow) {
     request_id: row.id,
     requester_name: row.requester_name,
     status: uiRequestState(row),
-    target_label: mutationTargetLabel(row),
+    target_label: systemAuth ? systemAuthTargetLabel(systemAuth) : mutationTargetLabel(row),
     verified_version: row.expected_version,
   };
 }
 
 export function projectHumanActivitySummary(row: RequestActivityRow) {
+  const systemAuth = row.action === "system.auth"
+    ? parseSystemAuthOperationSummary(row.operation_summary)
+    : undefined;
   return {
     action: projectApprovalAction(row.action),
     authorization_source: row.authorization_source,
     application_recognition: projectApplicationRecognition(row),
+    ...(systemAuth ? { system_auth: systemAuth } : {}),
     client: {
       ...projectBeholderDiagnostic(row.beholder_diagnostic),
       application: row.client_application,
@@ -108,8 +113,9 @@ export function projectHumanActivitySummary(row: RequestActivityRow) {
     request_id: row.request_id,
     requester_name: row.requester_name,
     status: uiRequestState(row),
-    target_label:
-      row.action === "secret.read" || row.action === "credential.use" || row.action === "system.auth"
+    target_label: systemAuth
+      ? systemAuthTargetLabel(systemAuth)
+      : row.action === "secret.read" || row.action === "credential.use" || row.action === "system.auth"
         ? `${row.item_title} · ${row.field_label}`
         : row.item_title,
     verified_version: row.expected_version,
@@ -117,10 +123,14 @@ export function projectHumanActivitySummary(row: RequestActivityRow) {
 }
 
 export function projectHumanActivityDetail(row: RequestActivityRow) {
+  const systemAuth = row.action === "system.auth"
+    ? parseSystemAuthOperationSummary(row.operation_summary)
+    : undefined;
   return {
     ...projectHumanActivitySummary(row),
     error: row.error_code ?? undefined,
     verified_facts: [
+      ...(systemAuth ? systemAuthMetadataFacts(systemAuth) : []),
       { label: "Authorization", value: row.authorization_source },
       { label: "Requester", value: row.requester_name },
       { label: "Completed", value: iso(row.terminal_at) },

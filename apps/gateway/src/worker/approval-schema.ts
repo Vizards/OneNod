@@ -317,6 +317,7 @@ class ApprovalSchema {
         application_signing_identifier TEXT,
         application_team_identifier TEXT,
         application_signer_name TEXT,
+        operation_summary TEXT,
         error_code TEXT
       )`,
       `CREATE TABLE IF NOT EXISTS gateway_crypto_state (
@@ -451,6 +452,7 @@ class ApprovalSchema {
     );
     this.ensureColumn("request_activity", "beholder_evidence_id", "TEXT");
     this.ensureColumn("request_activity", "beholder_key_id", "TEXT");
+    this.ensureColumn("request_activity", "operation_summary", "TEXT");
     this.ensureColumn(
       "ssh_authorization_grants",
       "item_title",
@@ -495,7 +497,8 @@ class ApprovalSchema {
       "use_count",
       "INTEGER NOT NULL DEFAULT 0 CHECK (use_count >= 0)",
     );
-    // Remembered approval grants are retired: revoke any legacy active rows on startup.
+    // Remembered approval grants are retired: revoke any legacy active rows on startup
+    // and expire any legacy unconsumed requests approved via remembered grants.
     const retiredAt = Date.now();
     this.sql.exec(
       `UPDATE ssh_authorization_grants SET revoked_at = ?
@@ -506,6 +509,11 @@ class ApprovalSchema {
       `UPDATE secret_authorization_grants SET revoked_at = ?
        WHERE revoked_at IS NULL`,
       retiredAt,
+    );
+    this.sql.exec(
+      `UPDATE requests
+       SET status = 'expired', authorized_until = NULL, error_code = COALESCE(error_code, 'grant_retired')
+       WHERE status = 'approved' AND authorization_source = 'remembered-grant'`,
     );
     this.migrateRequestClientObservation();
     this.ensureColumn("requester_enrollments", "terminal_at", "INTEGER");

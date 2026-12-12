@@ -15,11 +15,29 @@ func TestParseSudoTargetUser(t *testing.T) {
 		{"sudo -A -u postgres psql", "postgres"},
 		{"sudo --user=www-data ls /var/www", "www-data"},
 		{"sudo -A --user admin whoami", "admin"},
+		{"sudo -A curl -u demo https://example.org", "root"},
+		{"sudo -A -- df -u -h", "root"},
 	}
 	for _, tc := range cases {
 		if got := parseSudoTargetUser(tc.cmd); got != tc.want {
 			t.Errorf("parseSudoTargetUser(%q) = %q, want %q", tc.cmd, got, tc.want)
 		}
+	}
+}
+
+func TestRequestedHelpStopsAtDoubleDash(t *testing.T) {
+	if _, ok := requestedHelp([]string{"system-auth", "sudo", "--", "df", "-h"}); ok {
+		t.Fatal("expected requestedHelp to ignore -h after --")
+	}
+	if usage, ok := requestedHelp([]string{"system-auth", "sudo", "--help"}); !ok || !strings.Contains(usage, "system-auth") {
+		t.Fatalf("expected system-auth help before --, got usage=%q ok=%v", usage, ok)
+	}
+}
+
+func TestFormatSudoCommandRejectsTooLong(t *testing.T) {
+	longArg := strings.Repeat("a", 520)
+	if _, err := formatSudoCommand([]string{"echo", longArg}); err == nil {
+		t.Fatal("expected error for sudo command exceeding 512 chars")
 	}
 }
 

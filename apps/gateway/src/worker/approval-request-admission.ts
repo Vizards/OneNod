@@ -661,15 +661,26 @@ export class ApprovalRequestAdmission {
     const release = this.callbacks.reserveNewApproval(deviceId, false);
     try {
       let vaultItemTitle: string | undefined;
+      let storedItemTitle = systemAuthTitle(target);
+      let storedFieldLabel = systemAuthFieldLabel(target);
       let fieldType = "BROWSER";
       if (!isBrowserAction) {
+        if (fieldId !== "sealed_envelope") {
+          throw new GatewayHttpError("system_auth_field_invalid", 400);
+        }
         const metadata =
           this.executor.cachedSecretMetadata(itemId, fieldId, expectedVersion) ??
           (await this.executor.executeSecretMetadata(itemId, fieldId));
         if (metadata.version !== expectedVersion) {
           throw new GatewayHttpError("item_stale", 409);
         }
+        if (metadata.field_type !== "CONCEALED") {
+          throw new GatewayHttpError("system_auth_field_invalid", 400);
+        }
         vaultItemTitle = metadata.item_title;
+        // Preserve authentic Vault metadata so executeSecretRead envelope verification matches.
+        storedItemTitle = metadata.item_title;
+        storedFieldLabel = metadata.field_label;
         fieldType = metadata.field_type;
       }
       const requestId = crypto.randomUUID();
@@ -706,12 +717,12 @@ export class ApprovalRequestAdmission {
           expected_version: expectedVersion,
           expires_at: now + APPROVAL_TTL_MS,
           field_id: fieldId,
-          field_label: systemAuthFieldLabel(target, vaultItemTitle),
+          field_label: storedFieldLabel,
           field_type: fieldType,
           id: requestId,
           idempotency_key: idempotencyKey,
           item_id: itemId,
-          item_title: systemAuthTitle(target),
+          item_title: storedItemTitle,
           legacy_ssh_signed_consume: 0,
           requester_device_id: deviceId,
           requester_name: requester.displayName,
@@ -743,12 +754,8 @@ export class ApprovalRequestAdmission {
             : target.kind === "browser.action"
               ? "Browser approval requested"
               : "Mac system auth requested";
-        const pushBody =
-          target.kind === "macos.sudo"
-            ? `${requester.displayName}: ${target.command.slice(0, 120)}`
-            : target.kind === "browser.action"
-              ? `${requester.displayName}: ${systemAuthTitle(target)} — ${target.page_title.slice(0, 100)}`
-              : `${requester.displayName}: ${target.initiator} — ${target.reason.slice(0, 100)}`;
+        const shortCode = requestId.slice(0, 8).toUpperCase();
+        const pushBody = `${requester.displayName} · ${shortCode} — Open OneNod to review.`;
         this.notifications.queueApprovalPush({
           body: pushBody,
           requestId,

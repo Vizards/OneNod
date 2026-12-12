@@ -152,6 +152,7 @@ export class ApprovalReview {
                 WHERE approved.principal_scheme = request_activity.application_principal_scheme
                   AND approved.principal_id = request_activity.application_principal_id
               ) AS application_approved_before,
+              operation_summary,
               error_code
        FROM request_activity
        WHERE 1 = 1 ${activityCursorWhere}

@@ -176,6 +176,30 @@ export function systemAuthFieldLabel(
   return vaultItemTitle ? `${kindLabel} · ${vaultItemTitle}` : kindLabel;
 }
 
+export function systemAuthTargetLabel(metadata: StoredSystemAuthMetadata): string {
+  if (metadata.kind === "macos.sudo") {
+    const cmd = metadata.command ?? "sudo";
+    const title = cmd.length > 96 ? cmd.slice(0, 95) + "…" : cmd;
+    const field = metadata.vault_item_title ? `sudo · ${metadata.vault_item_title}` : "sudo";
+    return `${title} · ${field}`;
+  }
+  if (metadata.kind === "browser.action") {
+    let host = metadata.origin ?? "browser";
+    try {
+      if (metadata.origin) host = new URL(metadata.origin).host;
+    } catch {
+      // keep fallback host
+    }
+    const title = `${host} · ${metadata.action_label ?? "confirm"}`;
+    return metadata.page_title ? `${title} · ${metadata.page_title}` : title;
+  }
+  const title = metadata.initiator ?? "macOS system dialog";
+  const field = metadata.vault_item_title
+    ? `macOS dialog · ${metadata.vault_item_title}`
+    : "macOS dialog";
+  return `${title} · ${field}`;
+}
+
 export function encodeSystemAuthOperationSummary(
   target: SystemAuthTarget,
   vaultItemTitle?: string,

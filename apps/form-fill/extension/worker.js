@@ -1,6 +1,33 @@
 const hostName = "cc.onenod.form_fill";
 let nativePort;
 let prepared;
+const locatedTabs = new Map();
+
+function rememberLocatedTab(tabId, url) {
+  const token = crypto.randomUUID();
+  locatedTabs.set(token, { tabId, url });
+  while (locatedTabs.size > 64) {
+    const oldest = locatedTabs.keys().next().value;
+    if (!oldest) break;
+    locatedTabs.delete(oldest);
+  }
+  return token;
+}
+
+function resolveTabPageUrl(tab, request) {
+  if (request.match_token) {
+    const entry = locatedTabs.get(request.match_token);
+    if (!entry || entry.tabId !== tab.id || tab.url !== entry.url) {
+      return null;
+    }
+    return entry.url;
+  }
+  if (request.url) {
+    const expected = new URL(request.url).href;
+    return tab.url === expected ? expected : null;
+  }
+  return null;
+}
 
 function connect() {
   if (nativePort) return;
@@ -20,6 +47,7 @@ function connect() {
     if (nativePort === port) {
       nativePort = undefined;
       prepared = undefined;
+      locatedTabs.clear();
     }
   });
 }
@@ -122,7 +150,17 @@ async function locate(request) {
   return {
     status: "matches",
     tabs: tabs.map(tab => tab.id),
-    details: tabs.map(tab => ({ id: tab.id, url: tab.url, title: trimText(tab.title || "", 200) })),
+    details: tabs.map(tab => {
+      const facts = extractUrlFacts(tab.url);
+      // Never return raw query strings or URL fragments (may carry OAuth codes/tokens) to CLI.
+      return {
+        id: tab.id,
+        match_token: rememberLocatedTab(tab.id, tab.url),
+        origin: facts ? facts.origin : "",
+        path: facts ? facts.path : "",
+        title: trimText(tab.title || "", 200),
+      };
+    }),
   };
 }
 
@@ -134,20 +172,23 @@ async function handle(request) {
   }
   if (request.op === "inspect") {
     const tab = await chrome.tabs.get(request.tab);
-    const page = new URL(request.url).href;
-    if (tab.url !== page) return { status: "target_changed" };
-    const urlFacts = extractUrlFacts(tab.url);
-    if (!urlFacts) return { status: "unsupported_origin" };
+    const page = resolveTabPageUrl(tab, request);
+    if (!page) return { status: "target_changed" };
     const resolved = await resolveFrameTarget(tab, request.frame);
     if (resolved.error) return { status: resolved.error };
+    const topFacts = extractUrlFacts(page);
+    const frameFacts = extractUrlFacts(resolved.frame);
+    if (!topFacts || !frameFacts) return { status: "unsupported_origin" };
+    if (request.frame && frameFacts.origin !== topFacts.origin) {
+      return { status: "cross_origin_frame_rejected" };
+    }
     const [injection] = await chrome.scripting.executeScript({ target: resolved.target, files: ["fields.js"] });
     const result = await chrome.tabs.sendMessage(tab.id, { op: "inspect" }, { documentId: injection.documentId });
     if (result?.status !== "inspected") return result || { status: "browser_operation_failed" };
     return {
       ...result,
       tab: tab.id,
-      url: tab.url,
-      ...urlFacts,
+      ...frameFacts,
     };
   }
   if (request.op === "prepare") {
@@ -175,12 +216,16 @@ async function handle(request) {
   if (request.op === "prepare_action") {
     prepared = undefined;
     const tab = await chrome.tabs.get(request.tab);
-    const page = new URL(request.url).href;
-    if (tab.url !== page) return { status: "target_changed" };
-    const urlFacts = extractUrlFacts(tab.url);
-    if (!urlFacts) return { status: "unsupported_origin" };
+    const page = resolveTabPageUrl(tab, request);
+    if (!page) return { status: "target_changed" };
     const resolved = await resolveFrameTarget(tab, request.frame);
     if (resolved.error) return { status: resolved.error };
+    const topFacts = extractUrlFacts(page);
+    const frameFacts = extractUrlFacts(resolved.frame);
+    if (!topFacts || !frameFacts) return { status: "unsupported_origin" };
+    if (request.frame && frameFacts.origin !== topFacts.origin) {
+      return { status: "cross_origin_frame_rejected" };
+    }
     const [injection] = await chrome.scripting.executeScript({ target: resolved.target, files: ["fields.js"] });
     const opts = { documentId: injection.documentId };
     const result = await chrome.tabs.sendMessage(tab.id, {
@@ -194,13 +239,13 @@ async function handle(request) {
     if (result?.status !== "ready" || !result.facts) return result || { status: "browser_operation_failed" };
     const target = {
       kind: "browser.action",
-      origin: urlFacts.origin,
-      path: urlFacts.path,
-      page_title: trimText(result.facts.page_title || tab.title || urlFacts.origin, 200),
+      origin: frameFacts.origin,
+      path: frameFacts.path,
+      page_title: trimText(result.facts.page_title || tab.title || frameFacts.origin, 200),
       action_label: trimText(result.facts.action_label, 120),
-      ...(urlFacts.oauth_client ? { oauth_client: urlFacts.oauth_client } : {}),
-      ...(urlFacts.oauth_scopes ? { oauth_scopes: urlFacts.oauth_scopes } : {}),
-      ...(urlFacts.oauth_redirect_host ? { oauth_redirect_host: urlFacts.oauth_redirect_host } : {}),
+      ...(frameFacts.oauth_client ? { oauth_client: frameFacts.oauth_client } : {}),
+      ...(frameFacts.oauth_scopes ? { oauth_scopes: frameFacts.oauth_scopes } : {}),
+      ...(frameFacts.oauth_redirect_host ? { oauth_redirect_host: frameFacts.oauth_redirect_host } : {}),
       ...(result.facts.page_summary ? { page_summary: trimText(result.facts.page_summary, 420) } : {}),
       ...(result.facts.inputs_summary ? { inputs_summary: trimText(result.facts.inputs_summary, 240) } : {}),
     };
@@ -210,9 +255,17 @@ async function handle(request) {
   if (request.op === "apply_action") {
     const job = prepared;
     prepared = undefined;
+    const deadlineMs = Date.parse(String(request.authorized_until || ""));
+    if (!Number.isFinite(deadlineMs) || Date.now() > deadlineMs) {
+      return { status: "approval_expired" };
+    }
     if (!job || job.kind !== "action" || job.id !== request.id || (await chrome.tabs.get(job.tab)).url !== job.page)
       return { status: "target_changed" };
-    return await chrome.tabs.sendMessage(job.tab, { op: "apply_action", id: request.id }, job.opts);
+    return await chrome.tabs.sendMessage(
+      job.tab,
+      { op: "apply_action", id: request.id, deadline_ms: deadlineMs },
+      job.opts
+    );
   }
   if (request.op === "verify") {
     const tab = await chrome.tabs.get(request.tab);

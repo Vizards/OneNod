@@ -12,6 +12,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 import uuid
 
 ROOT = Path.home() / "Library/Application Support"
@@ -72,6 +73,30 @@ def caller_disconnected(conn):
     return bool(select.select([conn], [], [], 0)[0] and not conn.recv(1, socket.MSG_PEEK))
 
 
+def read_remaining_events(stdout_fd, initial_buf, timeout_sec):
+    buf = bytearray(initial_buf)
+    events = []
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        while b"\n" in buf:
+            line, _, rest = buf.partition(b"\n")
+            buf = bytearray(rest)
+            if line.strip():
+                with contextlib.suppress(ValueError, UnicodeDecodeError):
+                    events.append(json.loads(line.decode("utf-8")))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        readable, _, _ = select.select([stdout_fd], [], [], remaining)
+        if not readable:
+            break
+        chunk = os.read(stdout_fd, 4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return events
+
+
 def transact_click(conn, transport, req):
     selector = req.get("selector")
     checkboxes = req.get("checkboxes") or []
@@ -87,16 +112,23 @@ def transact_click(conn, transport, req):
         return {"status": "bad_request"}
 
     job = str(uuid.uuid4())
-    ready = browser({
+    prepare_req = {
         "op": "prepare_action",
         "id": job,
         "tab": req["tab"],
-        "url": req["url"],
         "frame": req.get("frame"),
         "selector": selector,
         "checkboxes": checkboxes,
         "inputs": inputs,
-    })
+    }
+    if req.get("match_token"):
+        prepare_req["match_token"] = req["match_token"]
+    elif req.get("url"):
+        prepare_req["url"] = req["url"]
+    else:
+        return {"status": "bad_request"}
+
+    ready = browser(prepare_req)
     if ready.get("status") != "ready":
         return ready
 
@@ -114,6 +146,7 @@ def transact_click(conn, transport, req):
     )
     dispatched = False
     request_id = None
+    authorized_until = None
     try:
         proc.stdin.write((json.dumps(target, separators=(",", ":")) + "\n").encode("utf-8"))
         proc.stdin.flush()
@@ -138,6 +171,7 @@ def transact_click(conn, transport, req):
                     })
                 elif kind == "approved":
                     request_id = ev.get("request_id") or request_id
+                    authorized_until = ev.get("authorized_until")
                     approved = True
                     break
             if approved:
@@ -161,8 +195,9 @@ def transact_click(conn, transport, req):
                 buf.extend(chunk)
 
         if caller_disconnected(conn):
+            # Request is already claimed (`executing`) on Gateway; report explicit failed-before-action.
             with contextlib.suppress(BrokenPipeError, OSError):
-                proc.stdin.write(b'{"outcome":"cancelled","detail":"caller_disconnected"}\n')
+                proc.stdin.write(b'{"outcome":"failed","detail":"caller_disconnected_before_action"}\n')
                 proc.stdin.flush()
                 proc.stdin.close()
             with contextlib.suppress(subprocess.TimeoutExpired):
@@ -170,19 +205,43 @@ def transact_click(conn, transport, req):
             return {"status": "caller_disconnected", **({"request_id": request_id} if request_id else {})}
 
         dispatched = True
-        result = browser({"op": "apply_action", "id": job})
+        result = browser({
+            "op": "apply_action",
+            "id": job,
+            "authorized_until": authorized_until,
+        })
         action_status = result.get("status", "action_failed")
         receipt = (
             {"outcome": "completed"}
             if action_status == "action_dispatched"
             else {"outcome": "failed", "detail": str(action_status)[:120]}
         )
-        with contextlib.suppress(BrokenPipeError, OSError):
+        receipt_sent = False
+        try:
             proc.stdin.write((json.dumps(receipt, separators=(",", ":")) + "\n").encode("utf-8"))
             proc.stdin.flush()
             proc.stdin.close()
+            receipt_sent = True
+        except (BrokenPipeError, OSError):
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+
+        tail_events = read_remaining_events(stdout_fd, buf, 15.0)
+        rc = None
         with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.communicate(timeout=15)
+            rc = proc.wait(timeout=5)
+
+        confirmed = receipt_sent and any(
+            ev.get("event") == "finished" and (not request_id or ev.get("request_id") == request_id)
+            for ev in tail_events
+        ) and (rc == 0 if action_status == "action_dispatched" else rc is not None)
+
+        if action_status == "action_dispatched" and not confirmed:
+            return {
+                "status": "action_dispatched_receipt_unconfirmed",
+                "tab": req["tab"],
+                **({"request_id": request_id} if request_id else {}),
+            }
         return {
             "status": action_status,
             "tab": req["tab"],
@@ -321,21 +380,37 @@ def locate_targets(url, url_prefix, tab, session):
         details = answer.get("details")
         if isinstance(details, list) and details:
             for item in details:
-                matches.append((path, item["id"], item.get("url") or url, item.get("title") or ""))
+                matches.append({
+                    "sock": path,
+                    "tab": item["id"],
+                    "match_token": item.get("match_token"),
+                    "origin": item.get("origin") or "",
+                    "path": item.get("path") or "",
+                    "title": item.get("title") or "",
+                })
         else:
             for tab_id in answer.get("tabs", []):
-                matches.append((path, tab_id, url, ""))
+                matches.append({
+                    "sock": path,
+                    "tab": tab_id,
+                    "match_token": None,
+                    "origin": "",
+                    "path": "",
+                    "title": "",
+                })
     return matches, sessions
 
 
 def format_targets(matches):
     targets = []
-    for path, tab_id, tab_url, title in matches:
-        entry = {"session": int(path.stem), "tab": tab_id}
-        if tab_url:
-            entry["url"] = tab_url
-        if title:
-            entry["title"] = title
+    for item in matches:
+        entry = {"session": int(item["sock"].stem), "tab": item["tab"]}
+        if item["origin"]:
+            entry["origin"] = item["origin"]
+        if item["path"]:
+            entry["path"] = item["path"]
+        if item["title"]:
+            entry["title"] = item["title"]
         targets.append(entry)
     return targets
 
@@ -385,22 +460,33 @@ def cli():
         return {"status": "matches", "targets": format_targets(matches)}
     if len(matches) != 1:
         return {"status": "ambiguous_target", "targets": format_targets(matches)}
-    path, tab, tab_url, _ = matches[0]
+    target = matches[0]
+    path = target["sock"]
+    tab = target["tab"]
     if args.action == "probe":
-        return call(path, {"op": "inspect", "tab": tab, "url": tab_url, "frame": args.frame_url})
+        req = {"op": "inspect", "tab": tab, "frame": args.frame_url}
+        if target["match_token"]:
+            req["match_token"] = target["match_token"]
+        else:
+            req["url"] = url
+        return call(path, req)
     if args.action == "verify":
-        return call(path, {"op": "verify", "tab": tab, "url": tab_url, "text": args.text})
+        return call(path, {"op": "verify", "tab": tab, "url": url, "text": args.text})
     if args.action == "click":
-        return call(path, {
+        req = {
             "op": "click",
             "tab": tab,
-            "url": tab_url,
             "frame": args.frame_url,
             "selector": args.selector,
             "checkboxes": args.checkbox,
             "inputs": args.input,
-        })
-    return call(path, {"op": "fill", "tab": tab, "url": tab_url, "fields": args.field,
+        }
+        if target["match_token"]:
+            req["match_token"] = target["match_token"]
+        else:
+            req["url"] = url
+        return call(path, req)
+    return call(path, {"op": "fill", "tab": tab, "url": url, "fields": args.field,
                        "frame": args.frame_url, "submit": args.submit})
 
 

@@ -4,6 +4,7 @@
   globalThis.oneNodFieldsInstalled = true;
   let pending;
   let pendingAction;
+  const filledNodes = new WeakSet();
 
   function queryAllDeep(selector) {
     const matches = [];
@@ -37,6 +38,12 @@
     return true;
   }
 
+  function readInputValue(el) {
+    if (el.isContentEditable) return el.textContent || "";
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) return el.value;
+    return "";
+  }
+
   function isVisible(el) {
     if (!(el instanceof HTMLElement) || !el.isConnected) return false;
     if (el.getClientRects().length === 0) return false;
@@ -44,10 +51,28 @@
     return style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0";
   }
 
-  function canClick(el) {
+  function isCheckboxVisible(el) {
+    if (isVisible(el)) return true;
+    if (el instanceof HTMLInputElement && el.labels) {
+      for (const label of el.labels) {
+        if (isVisible(label)) return true;
+      }
+    }
+    const parentLabel = el.closest("label");
+    return Boolean(parentLabel && isVisible(parentLabel));
+  }
+
+  function canBindActionButton(el, allowInitiallyDisabled) {
     if (!(el instanceof HTMLElement) || !el.isConnected) return false;
-    if (el.matches(":disabled") || el.getAttribute("aria-disabled") === "true") return false;
-    return isVisible(el);
+    if (!isVisible(el)) return false;
+    if (!allowInitiallyDisabled && (el.matches(":disabled") || el.getAttribute("aria-disabled") === "true")) {
+      return false;
+    }
+    return true;
+  }
+
+  function canClick(el) {
+    return canBindActionButton(el, false);
   }
 
   function canCheckbox(el) {
@@ -85,6 +110,43 @@
     );
   }
 
+  function isSkippedSummaryElement(el) {
+    if (!(el instanceof HTMLElement)) return true;
+    if (filledNodes.has(el)) return true;
+    const tag = el.tagName;
+    if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" ||
+        tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+      return true;
+    }
+    if (el.isContentEditable) return true;
+    const style = getComputedStyle(el);
+    return style.display === "none" || style.visibility === "hidden";
+  }
+
+  function extractSafeText(root, maxChars) {
+    const chunks = [];
+    let collected = 0;
+    function walk(node) {
+      if (collected >= maxChars * 2) return;
+      if (node.nodeType === Node.TEXT_NODE) {
+        const text = (node.nodeValue || "").trim();
+        if (text) {
+          chunks.push(text);
+          collected += text.length + 1;
+        }
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      if (isSkippedSummaryElement(node)) return;
+      for (const child of node.childNodes) {
+        walk(child);
+        if (collected >= maxChars * 2) return;
+      }
+    }
+    walk(root);
+    return cleanText(chunks.join(" "), maxChars);
+  }
+
   function extractPageSummary() {
     const roots = [
       document.querySelector("main"),
@@ -95,7 +157,7 @@
     ];
     for (const root of roots) {
       if (!(root instanceof HTMLElement)) continue;
-      const text = cleanText(root.innerText || "", 400);
+      const text = extractSafeText(root, 400);
       if (text) return text;
     }
     return "";
@@ -182,6 +244,7 @@
     for (const el of queryAllDeep('input[type="checkbox"]')) {
       if (checkboxes.length >= 20) break;
       if (!(el instanceof HTMLInputElement)) continue;
+      if (!isCheckboxVisible(el)) continue;
       const selector = uniqueSelector(el);
       if (!selector) continue;
       checkboxes.push({
@@ -253,15 +316,18 @@
         pending = null;
         pendingAction = null;
         if (location.href !== request.frame) return respond({status:"target_changed"});
-        const button = find(request.selector);
-        if (!canClick(button)) return respond({status:"action_missing_or_ambiguous"});
 
         const checkboxSelectors = Array.isArray(request.checkboxes) ? request.checkboxes : [];
+        const rawInputs = Array.isArray(request.inputs) ? request.inputs : [];
+        const hasPrefill = checkboxSelectors.length > 0 || rawInputs.length > 0;
+
+        const button = find(request.selector);
+        if (!canBindActionButton(button, hasPrefill)) return respond({status:"action_missing_or_ambiguous"});
+
         const checkboxes = checkboxSelectors.map(find);
         if (!checkboxes.every(canCheckbox) || new Set(checkboxes).size !== checkboxes.length)
           return respond({status:"checkbox_missing_or_ambiguous"});
 
-        const rawInputs = Array.isArray(request.inputs) ? request.inputs : [];
         const inputSelectors = [];
         const inputValues = [];
         const inputEls = [];
@@ -284,20 +350,28 @@
         const pageSummary = extractPageSummary();
         const summaryParts = [];
         for (let i = 0; i < inputEls.length; i++) {
-          const name = elementLabel(inputEls[i]) || inputSelectors[i];
-          summaryParts.push(`${name}=${cleanText(inputValues[i], 64)}`);
+          const name = cleanText(elementLabel(inputEls[i]) || inputSelectors[i], 40);
+          summaryParts.push(`${name}=${cleanText(inputValues[i], 48)}`);
         }
         for (let i = 0; i < checkboxes.length; i++) {
-          const name = elementLabel(checkboxes[i]) || checkboxSelectors[i];
+          const name = cleanText(elementLabel(checkboxes[i]) || checkboxSelectors[i], 48);
           summaryParts.push(`check: ${name}`);
         }
-        const inputsSummary = cleanText(summaryParts.join("; "), 240);
+        const joinedSummary = summaryParts.join("; ");
+        if ([...joinedSummary].length > 240) {
+          return respond({status:"inputs_summary_too_long"});
+        }
+        const inputsSummary = cleanText(joinedSummary, 240);
 
         pendingAction = {
           id: request.id,
           url: location.href,
           button,
           selector: request.selector,
+          actionLabel,
+          pageTitle,
+          pageSummary,
+          hasPrefill,
           checkboxes,
           checkboxSelectors,
           inputs: inputEls,
@@ -317,31 +391,51 @@
       if (request.op === "apply_action") {
         const job = pendingAction;
         pendingAction = null;
+        const deadlineMs = typeof request.deadline_ms === "number" ? request.deadline_ms : 0;
+        if (!deadlineMs || Date.now() > deadlineMs) {
+          return respond({status:"approval_expired"});
+        }
+        const currentLabel = job ? (elementLabel(job.button) || job.button.tagName.toLowerCase()) : "";
+        const currentTitle = cleanText(document.title || "", 200) || location.host || "Browser page";
+        const currentSummary = extractPageSummary();
         if (!job || job.id !== request.id || job.url !== location.href ||
-            !canClick(job.button) || job.button !== find(job.selector) ||
+            !canBindActionButton(job.button, job.hasPrefill) || job.button !== find(job.selector) ||
+            currentLabel !== job.actionLabel ||
+            currentTitle !== job.pageTitle ||
+            currentSummary !== job.pageSummary ||
             !job.checkboxes.every((el, i) => canCheckbox(el) && el === find(job.checkboxSelectors[i])) ||
             !job.inputs.every((el, i) => canFillNonSecret(el) && el === find(job.inputSelectors[i])))
           return respond({status:"target_changed"});
 
         for (const [i, el] of job.checkboxes.entries()) {
+          if (Date.now() > deadlineMs) return respond({status:"approval_expired"});
           if (location.href !== job.url || !canCheckbox(el) || el !== find(job.checkboxSelectors[i]))
             return respond({status:"target_changed_during_action"});
           if (!el.checked) el.click();
         }
         for (const [i, el] of job.inputs.entries()) {
+          if (Date.now() > deadlineMs) return respond({status:"approval_expired"});
           if (location.href !== job.url || !canFillNonSecret(el) || el !== find(job.inputSelectors[i]))
             return respond({status:"target_changed_during_action"});
           write(el, job.inputValues[i]);
         }
 
         const dispatchClick = () => {
-          if (location.href !== job.url || !canClick(job.button) || job.button !== find(job.selector))
+          if (Date.now() > deadlineMs) return respond({status:"approval_expired"});
+          const finalLabel = elementLabel(job.button) || job.button.tagName.toLowerCase();
+          if (location.href !== job.url || !canClick(job.button) || job.button !== find(job.selector) ||
+              finalLabel !== job.actionLabel) {
             return respond({status:"action_unavailable"});
+          }
+          if (!job.checkboxes.every((el, i) => canCheckbox(el) && el === find(job.checkboxSelectors[i]) && el.checked) ||
+              !job.inputs.every((el, i) => canFillNonSecret(el) && el === find(job.inputSelectors[i]) && readInputValue(el) === job.inputValues[i])) {
+            return respond({status:"target_changed_during_action"});
+          }
           respond({status:"action_dispatched"});
           job.button.click();
         };
 
-        if (job.checkboxes.length > 0 || job.inputs.length > 0) {
+        if (job.hasPrefill) {
           setTimeout(dispatchClick, 0);
           return true;
         }
@@ -359,6 +453,7 @@
       for (const [i, el] of job.fields.entries()) {
         if (location.href !== job.url || !canFill(el) || el !== find(job.selectors[i]))
           return respond({status:"target_changed_during_fill"});
+        filledNodes.add(el);
         write(el, request.values[i]);
       }
       if (!job.submit) return respond({status:"filled"});

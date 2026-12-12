@@ -90,7 +90,7 @@ export function approvalQuestion(request: RequestSummary): string {
         } catch {
           // keep fallback host
         }
-        return `Allow “${request.systemAuth.actionLabel ?? "confirm"}” on ${host}?`;
+        return `Allow “${request.systemAuth.actionLabel ?? "confirm"}” on ${host} (${request.requesterName})?`;
       }
       return `Allow ${request.systemAuth?.initiator ?? application} system auth on ${request.requesterName}?`;
     case "system.auth.check":

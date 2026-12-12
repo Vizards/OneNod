@@ -327,6 +327,9 @@ const catalogSearchUsage = "usage: may [global flags] catalog search <query>"
 func requestedHelp(args []string) (string, bool) {
 	helpRequested := false
 	for _, argument := range args {
+		if argument == "--" {
+			break
+		}
 		if argument == "-h" || argument == "--help" {
 			helpRequested = true
 			break
@@ -335,6 +338,9 @@ func requestedHelp(args []string) (string, bool) {
 	if !helpRequested {
 		for index := 0; index < len(args); index++ {
 			argument := args[index]
+			if argument == "--" {
+				break
+			}
 			switch argument {
 			case "-origin", "--origin", "-poll-interval", "--poll-interval", "-timeout", "--timeout":
 				index++
@@ -356,6 +362,9 @@ func requestedHelp(args []string) (string, bool) {
 	command := make([]string, 0, 3)
 	for index := 0; index < len(args); index++ {
 		argument := args[index]
+		if argument == "--" {
+			break
+		}
 		if argument == "help" || argument == "-h" || argument == "--help" {
 			continue
 		}
