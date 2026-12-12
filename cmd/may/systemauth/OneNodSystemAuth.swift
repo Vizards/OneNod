@@ -756,7 +756,7 @@ func extractMayItemID(from mayOutput: String) -> String? {
 }
 
 final class SealWindowController: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    let titleText: String
+    let titleText: String?
     let deviceID: String
     let mayBin: String
     let gatewayOrigin: String?
@@ -770,7 +770,7 @@ final class SealWindowController: NSObject, NSApplicationDelegate, NSWindowDeleg
     var exitCode: Int32 = 1
 
     init(
-        titleText: String,
+        titleText: String?,
         deviceID: String,
         mayBin: String,
         gatewayOrigin: String?,
@@ -800,7 +800,13 @@ final class SealWindowController: NSObject, NSApplicationDelegate, NSWindowDeleg
         window.level = .floating
 
         let content = NSView(frame: rect)
-        let desc = "Enter this Mac's login password.\nIt is encrypted immediately with this Mac's Secure Enclave public key and saved as ciphertext in 1Password Agent Vault (“\(titleText)”). Plaintext never touches disk, terminal, or any Agent."
+        let desc: String
+        if let itemID = existingItemID, !itemID.isEmpty {
+            desc = "Enter this Mac's login password.\nIt is encrypted immediately with this Mac's Secure Enclave public key and updates item \(itemID) in 1Password Agent Vault. Plaintext never touches disk, terminal, or any Agent."
+        } else {
+            let targetTitle = titleText ?? "OneNod System Auth — \(Host.current().localizedName ?? "Mac")"
+            desc = "Enter this Mac's login password.\nIt is encrypted immediately with this Mac's Secure Enclave public key and saved as ciphertext in 1Password Agent Vault (“\(targetTitle)”). Plaintext never touches disk, terminal, or any Agent."
+        }
         let lbl = NSTextField(wrappingLabelWithString: desc)
         lbl.frame = NSRect(x: 20, y: 120, width: 450, height: 72)
         content.addSubview(lbl)
@@ -864,10 +870,12 @@ final class SealWindowController: NSObject, NSApplicationDelegate, NSWindowDeleg
                 : "Encrypted locally! Approve item creation on your phone..."
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
+                    let isUpdate = self.existingItemID?.isEmpty == false
+                    let createTitle = self.titleText ?? "OneNod System Auth — \(Host.current().localizedName ?? "Mac")"
                     let mayOut = try saveSealedEnvelopeToOneNod(
                         mayBin: self.mayBin,
                         gatewayOrigin: self.gatewayOrigin,
-                        title: self.titleText,
+                        title: createTitle,
                         existingItemID: self.existingItemID,
                         env: env
                     )
@@ -878,7 +886,7 @@ final class SealWindowController: NSObject, NSApplicationDelegate, NSWindowDeleg
                     DispatchQueue.main.async {
                         struct SealResult: Encodable {
                             let status: String
-                            let title: String
+                            let title: String?
                             let itemID: String
                             let rotatedKey: Bool
                             let deviceID: String
@@ -888,7 +896,7 @@ final class SealWindowController: NSObject, NSApplicationDelegate, NSWindowDeleg
                         }
                         emitJSON(SealResult(
                             status: "sealed",
-                            title: self.titleText,
+                            title: isUpdate ? nil : createTitle,
                             itemID: savedItemID,
                             rotatedKey: self.pendingRotatedKeyBlob != nil,
                             deviceID: env.deviceID,
@@ -990,7 +998,7 @@ func cmdInitKey(args: [String]) {
 }
 
 func cmdSealGUI(args: [String]) {
-    var titleText = "OneNod System Auth — \(Host.current().localizedName ?? "Mac")"
+    var explicitTitle: String? = nil
     var deviceID = ""
     var mayBin = kDefaultMayPath
     var gatewayOrigin: String? = nil
@@ -999,7 +1007,7 @@ func cmdSealGUI(args: [String]) {
     var i = 0
     while i < args.count {
         switch args[i] {
-        case "--title": if i + 1 < args.count { titleText = args[i + 1]; i += 2 } else { i += 1 }
+        case "--title": if i + 1 < args.count { explicitTitle = args[i + 1]; i += 2 } else { i += 1 }
         case "--device-id": if i + 1 < args.count { deviceID = args[i + 1]; i += 2 } else { i += 1 }
         case "--may-bin": if i + 1 < args.count { mayBin = args[i + 1]; i += 2 } else { i += 1 }
         case "--origin": if i + 1 < args.count { gatewayOrigin = args[i + 1]; i += 2 } else { i += 1 }
@@ -1012,6 +1020,17 @@ func cmdSealGUI(args: [String]) {
         logErr("Missing --device-id")
         exit(2)
     }
+    let trimmedItemID = existingItemID?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let normalizedItemID = (trimmedItemID?.isEmpty == false) ? trimmedItemID : nil
+    let trimmedTitle = explicitTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let normalizedTitle = (trimmedTitle?.isEmpty == false) ? trimmedTitle : nil
+    if normalizedItemID != nil && normalizedTitle != nil {
+        logErr("--title cannot be combined with --item")
+        exit(2)
+    }
+    let titleText: String? = (normalizedItemID != nil)
+        ? nil
+        : (normalizedTitle ?? "OneNod System Auth — \(Host.current().localizedName ?? "Mac")")
     do {
         let key: SecureEnclave.P256.KeyAgreement.PrivateKey
         let pendingBlob: Data?
@@ -1029,7 +1048,7 @@ func cmdSealGUI(args: [String]) {
             deviceID: deviceID,
             mayBin: mayBin,
             gatewayOrigin: gatewayOrigin,
-            existingItemID: existingItemID,
+            existingItemID: normalizedItemID,
             publicKey: key.publicKey,
             pendingRotatedKeyBlob: pendingBlob
         )

@@ -104,3 +104,15 @@ func TestSystemAuthUsageListsSealFlagsAndOmitsAskpass(t *testing.T) {
 		t.Fatalf("expected retired sudo-askpass to be omitted from systemAuthUsage: %s", systemAuthUsage)
 	}
 }
+
+func TestValidateSystemAuthSealFlags(t *testing.T) {
+	if err := validateSystemAuthSealFlags("Studio", ""); err != nil {
+		t.Fatalf("unexpected error for create with --title: %v", err)
+	}
+	if err := validateSystemAuthSealFlags("", "item-123"); err != nil {
+		t.Fatalf("unexpected error for update with --item: %v", err)
+	}
+	if err := validateSystemAuthSealFlags("Office", "item-123"); err == nil {
+		t.Fatal("expected error when combining --title with --item")
+	}
+}

@@ -26,7 +26,7 @@ const systemAuthUsage = `usage: may [global flags] system-auth <subcommand> [opt
 Subcommands:
   check                                   Run a one-time encrypted Mac diagnostic check
   status                                  Inspect local OneNodSystemAuth.app, Accessibility, and SE key status
-  seal [--title TITLE] [--item ITEM_ID] [--rotate-key]
+  seal [--title TITLE | --item ITEM_ID] [--rotate-key]
                                           Seal or update this Mac's login password with Secure Enclave in 1Password Agent Vault
   dialog [--item ID] [--reason-contains S] [--timeout 30s]
                                           Approve and complete an active macOS LocalAuthentication dialog via OneNod
@@ -225,7 +225,12 @@ func runSystemAuthSeal(args []string, config cliConfig, deps dependencies) error
 		return err
 	}
 	if flags.NArg() != 0 {
-		return errors.New("usage: may system-auth seal [--title TITLE] [--item ITEM_ID] [--rotate-key]")
+		return errors.New("usage: may system-auth seal [--title TITLE | --item ITEM_ID] [--rotate-key]")
+	}
+	trimmedTitle := strings.TrimSpace(*title)
+	trimmedItem := strings.TrimSpace(*itemID)
+	if err := validateSystemAuthSealFlags(trimmedTitle, trimmedItem); err != nil {
+		return err
 	}
 	appPath, err := systemAuthAppPath()
 	if err != nil {
@@ -238,8 +243,8 @@ func runSystemAuthSeal(args []string, config cliConfig, deps dependencies) error
 	if err != nil {
 		return err
 	}
-	itemTitle := strings.TrimSpace(*title)
-	if itemTitle == "" {
+	itemTitle := trimmedTitle
+	if trimmedItem == "" && itemTitle == "" {
 		host, _ := os.Hostname()
 		host = strings.TrimSuffix(host, ".local")
 		if host == "" {
@@ -262,15 +267,16 @@ func runSystemAuthSeal(args []string, config cliConfig, deps dependencies) error
 	openArgs := []string{
 		"-n", "-W", "--stdout", outPath, "-a", appPath,
 		"--args", "seal-gui",
-		"--title", itemTitle,
 		"--device-id", credential.DeviceID,
 		"--may-bin", mayBin,
 	}
 	if trimmedOrigin := strings.TrimSpace(config.origin); trimmedOrigin != "" {
 		openArgs = append(openArgs, "--origin", trimmedOrigin)
 	}
-	if trimmedItem := strings.TrimSpace(*itemID); trimmedItem != "" {
+	if trimmedItem != "" {
 		openArgs = append(openArgs, "--item", trimmedItem)
+	} else {
+		openArgs = append(openArgs, "--title", itemTitle)
 	}
 	if *rotateKey {
 		openArgs = append(openArgs, "--rotate-key")
@@ -288,6 +294,13 @@ func runSystemAuthSeal(args []string, config cliConfig, deps dependencies) error
 	}
 	_, err = deps.stdout.Write(data)
 	return err
+}
+
+func validateSystemAuthSealFlags(title, itemID string) error {
+	if title != "" && itemID != "" {
+		return errors.New("--title can only be used when creating a new item (cannot be combined with --item)")
+	}
+	return nil
 }
 
 func resolveSystemAuthVaultItem(

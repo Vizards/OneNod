@@ -125,7 +125,7 @@
       );
     }
     return cleanText(
-      el.innerText || el.textContent || el.getAttribute("aria-label") || el.title || el.value || "",
+      extractSafeText(el, 120) || el.getAttribute("aria-label") || el.title || el.value || "",
       120
     );
   }
