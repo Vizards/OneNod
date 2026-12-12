@@ -104,6 +104,20 @@
         120
       );
     }
+    if (el.isContentEditable) {
+      const labelledBy = el.getAttribute("aria-labelledby");
+      const labelledText = labelledBy
+        ? labelledBy
+            .split(/\s+/)
+            .map((id) => document.getElementById(id)?.innerText || "")
+            .join(" ")
+        : "";
+      const closestLabel = !labelledText && el.closest("label") ? el.closest("label").innerText : "";
+      return cleanText(
+        labelledText || closestLabel || el.getAttribute("aria-label") || el.getAttribute("data-placeholder") || el.title || el.id || "",
+        120
+      );
+    }
     return cleanText(
       el.innerText || el.textContent || el.getAttribute("aria-label") || el.title || el.value || "",
       120
@@ -296,6 +310,7 @@
     if (sender.id !== chrome.runtime.id) return;
     try {
       if (request.op === "inspect") {
+        if (request.frame && location.href !== request.frame) return respond({ status: "target_changed" });
         return respond(inspectDocument());
       }
       if (request.op === "prepare") {

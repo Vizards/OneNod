@@ -62,16 +62,32 @@ chrome.action.onClicked.addListener(connect);
 chrome.alarms.onAlarm.addListener(connect);
 connect();
 
-function trimText(value, maxLen) {
+function cleanInlineText(value) {
   let raw = "";
   for (const ch of String(value || "")) {
     const cp = ch.codePointAt(0);
     raw += cp < 0x20 || cp === 0x7f ? " " : ch;
   }
-  const text = raw.replace(/\s+/g, " ").trim();
+  return raw.replace(/\s+/g, " ").trim();
+}
+
+function trimText(value, maxLen) {
+  const text = cleanInlineText(value);
   if (!text) return "";
   const chars = [...text];
   return chars.length > maxLen ? chars.slice(0, Math.max(1, maxLen - 1)).join("") + "…" : text;
+}
+
+function uniqueQueryValues(searchParams, key) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of searchParams.getAll(key)) {
+    const cleaned = cleanInlineText(raw);
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+  }
+  return out;
 }
 
 function extractUrlFacts(pageUrl) {
@@ -88,12 +104,13 @@ function extractUrlFacts(pageUrl) {
       "",
     160
   );
-  const scopePart = trimText(parsed.searchParams.get("scope") || "", 180);
-  const resourcePart = trimText(parsed.searchParams.get("resource") || "", 120);
-  const scopes = trimText(
-    scopePart && resourcePart ? `${scopePart} (${resourcePart})` : scopePart || resourcePart,
-    240
-  );
+  const scopeRaw = uniqueQueryValues(parsed.searchParams, "scope").join(" ");
+  const resources = uniqueQueryValues(parsed.searchParams, "resource");
+  const resourceRaw = resources.join(", ");
+  const rawScopes =
+    scopeRaw && resourceRaw ? `${scopeRaw} (${resourceRaw})` : scopeRaw || resourceRaw;
+  const oauthScopesTruncated = resources.length > 0 && [...rawScopes].length > 240;
+  const scopes = trimText(rawScopes, 240);
   let redirectHost = "";
   const redirectRaw = parsed.searchParams.get("redirect_uri");
   if (redirectRaw) {
@@ -113,6 +130,7 @@ function extractUrlFacts(pageUrl) {
     ...(client ? { oauth_client: client } : {}),
     ...(scopes ? { oauth_scopes: scopes } : {}),
     ...(redirectHost ? { oauth_redirect_host: redirectHost } : {}),
+    ...(oauthScopesTruncated ? { oauth_scopes_truncated: true } : {}),
   };
 }
 
@@ -183,12 +201,17 @@ async function handle(request) {
       return { status: "cross_origin_frame_rejected" };
     }
     const [injection] = await chrome.scripting.executeScript({ target: resolved.target, files: ["fields.js"] });
-    const result = await chrome.tabs.sendMessage(tab.id, { op: "inspect" }, { documentId: injection.documentId });
+    const result = await chrome.tabs.sendMessage(
+      tab.id,
+      { op: "inspect", frame: resolved.frame },
+      { documentId: injection.documentId }
+    );
     if (result?.status !== "inspected") return result || { status: "browser_operation_failed" };
+    const { oauth_scopes_truncated: _truncated, ...publicFrameFacts } = frameFacts;
     return {
       ...result,
       tab: tab.id,
-      ...frameFacts,
+      ...publicFrameFacts,
     };
   }
   if (request.op === "prepare") {
@@ -225,6 +248,9 @@ async function handle(request) {
     if (!topFacts || !frameFacts) return { status: "unsupported_origin" };
     if (request.frame && frameFacts.origin !== topFacts.origin) {
       return { status: "cross_origin_frame_rejected" };
+    }
+    if (frameFacts.oauth_scopes_truncated) {
+      return { status: "oauth_scopes_too_long" };
     }
     const [injection] = await chrome.scripting.executeScript({ target: resolved.target, files: ["fields.js"] });
     const opts = { documentId: injection.documentId };

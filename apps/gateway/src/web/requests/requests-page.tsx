@@ -1,6 +1,7 @@
 import { BeholderReviewLink } from "../components/beholder-diagnostic.js";
 import { startAuthentication } from "../utils/passkey";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useLocation } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type {
   ApplicationRecognition,
@@ -87,7 +88,7 @@ export function RequestsPage() {
     [enrollments.data?.enrollments, requests.data?.requests],
   );
   useExpiryRefresh(deadlines, now, refreshQueue);
-  useRequestDeepLinkFocus(requests.isSuccess, pendingRequests.length, refreshQueue);
+  useRequestDeepLinkFocus(requests.isSuccess, pendingRequests);
 
   return (
     <section aria-labelledby="requests-title">
@@ -154,36 +155,47 @@ export function RequestsPage() {
 
 function useRequestDeepLinkFocus(
   ready: boolean,
-  pendingCount: number,
-  onNotificationFocus: () => void,
+  pendingRequests: RequestSummary[],
 ): void {
+  const locationHash = useLocation({ select: (location) => location.hash });
+  const normalizedHash = locationHash
+    ? locationHash.startsWith("#")
+      ? locationHash
+      : `#${locationHash}`
+    : "";
   const [targetHash, setTargetHash] = useState(() =>
-    window.location.hash.startsWith("#request-") ? window.location.hash : "",
+    normalizedHash.startsWith("#request-") ? normalizedHash : "",
   );
 
   useEffect(() => {
-    if (!("serviceWorker" in navigator)) return;
-    const handleMessage = (event: MessageEvent): void => {
-      const data = event.data as { hash?: unknown; type?: unknown } | null;
-      if (!data || data.type !== "onenod:focus-request") return;
-      onNotificationFocus();
-      if (typeof data.hash === "string" && data.hash.startsWith("#request-")) {
-        window.history.replaceState(
-          null,
-          "",
-          `${window.location.pathname}${window.location.search}${data.hash}`,
-        );
-        setTargetHash(data.hash);
-      }
-    };
-    navigator.serviceWorker.addEventListener("message", handleMessage);
-    return () => {
-      navigator.serviceWorker.removeEventListener("message", handleMessage);
-    };
-  }, [onNotificationFocus]);
+    if (normalizedHash.startsWith("#request-")) {
+      setTargetHash(normalizedHash);
+    }
+  }, [normalizedHash]);
 
   useEffect(() => {
-    if (!ready || !targetHash.startsWith("#request-")) return;
+    const handleFocusEvent = (event: Event): void => {
+      const detail = (event as CustomEvent<{ hash?: unknown }>).detail;
+      if (typeof detail?.hash === "string" && detail.hash.startsWith("#request-")) {
+        setTargetHash(detail.hash);
+      }
+    };
+    window.addEventListener("onenod:focus-request", handleFocusEvent);
+    return () => {
+      window.removeEventListener("onenod:focus-request", handleFocusEvent);
+    };
+  }, []);
+
+  const targetRequestId = targetHash.startsWith("#request-")
+    ? targetHash.slice("#request-".length)
+    : "";
+  const targetPresent = Boolean(
+    targetRequestId &&
+      pendingRequests.some((request) => request.requestId === targetRequestId),
+  );
+
+  useEffect(() => {
+    if (!ready || !targetHash.startsWith("#request-") || !targetPresent) return;
     const frame = window.requestAnimationFrame(() => {
       const target = document.getElementById(targetHash.slice(1));
       if (!target) return;
@@ -192,7 +204,7 @@ function useRequestDeepLinkFocus(
       setTargetHash("");
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [pendingCount, ready, targetHash]);
+  }, [ready, targetHash, targetPresent]);
 }
 
 function RequesterEnrollmentCard({

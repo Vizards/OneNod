@@ -300,7 +300,7 @@ Usage:
   may [--origin URL] preflight
   may [--origin URL] enroll [--name "MacBook"] [--new-identity]
   may [--origin URL] catalog search <query>
-  may [--origin URL] system-auth <check|status|seal|dialog|sudo|sudo-askpass|browser-approve> ...
+  may [--origin URL] system-auth <check|status|seal|dialog|sudo|browser-approve> ...
   may [--origin URL] read [--no-newline] op://Agent/<item>/<field>
   may [--origin URL] secret read --item <id> --field <id> [--expected-version n] [--raw]
   may [--origin URL] item create --spec <file|->

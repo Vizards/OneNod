@@ -1180,6 +1180,15 @@ func cmdDialogSession(args: [String]) -> Int32 {
                             return 1
                         }
                         Thread.sleep(forTimeInterval: 0.08)
+                        guard Date() < authDeadline, isVerifiedAppleLAUIAgent(pid: dialog.uiAgentPID) else {
+                            sendSocketJSON(fd, ["event": "filled", "ok": false, "error": "approval_expired"])
+                            return 1
+                        }
+                        let submitSession = isUnlockedConsoleSession()
+                        guard submitSession.ok else {
+                            sendSocketJSON(fd, ["event": "filled", "ok": false, "error": submitSession.detail])
+                            return 1
+                        }
                         var submitErr: AXError = .failure
                         if let btn = dialog.confirmButton {
                             submitErr = AXUIElementPerformAction(btn, kAXPressAction as CFString)

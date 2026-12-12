@@ -199,8 +199,10 @@ deployment confirmation. Its dogfooding limitations are explicit:
 - The opt-in agy adapter treats the full user message received by the native
   harness as intent evidence. A host that edits that message can influence
   the decision. Core checks the process lifetime, explicit turn and shell
-  tool for standalone and embedded agy. A vendor signature and configured
-  build pin supply additional evidence for production signing. It freezes
+  tool for standalone and embedded agy. Core verifies the vendor code signature
+  and signing identifier under the configured runtime path or directory prefix
+  (accepting updated signed releases without re-pinning), and enforces an exact
+  build `CDHash` pin when explicitly configured. It freezes
   visible messages and native tool calls and results at the shell invocation.
   Raw JSONL size does not gate review. A protected prompt hook can start
   observation mid-session at a corroborated user turn. Earlier unobserved
@@ -216,8 +218,10 @@ deployment confirmation. Its dogfooding limitations are explicit:
   model can return an incorrect decision or an invalid response. Interactive
   approval handles missing evidence and invalid responses.
 - The opt-in Claude Code adapter uses the same trust boundary for the CLI
-  and hosts that run a signed Claude executable. Core pins each build and
-  pairs each native user submission with the matching primary transcript
+  and hosts that run a signed Claude executable. Core verifies the vendor code
+  signature and signing identifier under the configured runtime path or
+  directory prefix (enforcing an exact `CDHash` pin when explicitly specified)
+  and pairs each native user submission with the matching primary transcript
   message. Intent includes the full text Claude received from the host.
   A protected Bash hook supplies the pending tool ID and arguments. The
   model can retrieve visible assistant replies and completed tool exchanges

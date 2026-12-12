@@ -1,5 +1,6 @@
-import { useQuery } from "@tanstack/react-query";
-import { Link, Outlet } from "@tanstack/react-router";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link, Outlet, useNavigate } from "@tanstack/react-router";
+import { useEffect } from "react";
 
 import {
   getHumanState,
@@ -28,6 +29,7 @@ export function RootLayout() {
     humanState.data?.authenticated && humanState.data.deviceTrusted,
   );
   useHumanRealtime(trusted);
+  useNotificationFocusNavigation();
   const pendingApprovalCount = useApprovalAppBadge(trusted);
 
   const releaseMismatch = Boolean(
@@ -152,4 +154,55 @@ function NavigationBadge({ count }: { count: number }) {
       {count > 99 ? "99+" : count}
     </span>
   );
+}
+
+function useNotificationFocusNavigation(): void {
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    if (!("serviceWorker" in navigator)) return;
+    const handleMessage = (event: MessageEvent): void => {
+      const data = event.data as {
+        hash?: unknown;
+        type?: unknown;
+        url?: unknown;
+      } | null;
+      if (!data || data.type !== "onenod:focus-request") return;
+
+      void Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["requests"] }),
+        queryClient.invalidateQueries({ queryKey: ["requester-enrollments"] }),
+      ]);
+
+      let rawHash = "";
+      if (typeof data.hash === "string") {
+        rawHash = data.hash;
+      } else if (typeof data.url === "string") {
+        try {
+          rawHash = new URL(data.url, window.location.origin).hash;
+        } catch {
+          rawHash = "";
+        }
+      }
+      const hashId = rawHash.replace(/^#/, "");
+      const validHash = hashId.startsWith("request-") ? hashId : undefined;
+      void navigate({
+        to: "/requests",
+        ...(validHash ? { hash: validHash } : {}),
+        replace: window.location.pathname === "/requests",
+      });
+      if (validHash) {
+        window.dispatchEvent(
+          new CustomEvent("onenod:focus-request", {
+            detail: { hash: `#${validHash}` },
+          }),
+        );
+      }
+    };
+    navigator.serviceWorker.addEventListener("message", handleMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener("message", handleMessage);
+    };
+  }, [navigate, queryClient]);
 }

@@ -84,3 +84,23 @@ func TestBrowserActionRequestOmitsVaultFields(t *testing.T) {
 		t.Fatalf("browser.action request unexpectedly serialized Vault fields: %s", s)
 	}
 }
+
+func TestHasExactCodesignIdentifier(t *testing.T) {
+	valid := "Executable=/Users/test/.onenod/system-auth/OneNodSystemAuth.app/Contents/MacOS/OneNodSystemAuth\nIdentifier=dev.onenod.system-auth\nFormat=app bundle with Mach-O thin (arm64)\n"
+	if !hasExactCodesignIdentifier(valid, "dev.onenod.system-auth") {
+		t.Fatal("expected exact identifier to match")
+	}
+	suffixed := "Identifier=dev.onenod.system-auth.test\nFormat=app bundle\n"
+	if hasExactCodesignIdentifier(suffixed, "dev.onenod.system-auth") {
+		t.Fatal("expected suffixed identifier to be rejected")
+	}
+}
+
+func TestSystemAuthUsageListsSealFlagsAndOmitsAskpass(t *testing.T) {
+	if !strings.Contains(systemAuthUsage, "--item ITEM_ID") || !strings.Contains(systemAuthUsage, "--rotate-key") {
+		t.Fatalf("expected seal flags in systemAuthUsage: %s", systemAuthUsage)
+	}
+	if strings.Contains(systemAuthUsage, "sudo-askpass") {
+		t.Fatalf("expected retired sudo-askpass to be omitted from systemAuthUsage: %s", systemAuthUsage)
+	}
+}
