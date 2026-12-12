@@ -104,13 +104,14 @@ function extractUrlFacts(pageUrl) {
       "",
     160
   );
+  const MAX_OAUTH_SCOPES_CHARS = 2048;
   const scopeRaw = uniqueQueryValues(parsed.searchParams, "scope").join(" ");
   const resources = uniqueQueryValues(parsed.searchParams, "resource");
   const resourceRaw = resources.join(", ");
   const rawScopes =
     scopeRaw && resourceRaw ? `${scopeRaw} (${resourceRaw})` : scopeRaw || resourceRaw;
-  const oauthScopesTruncated = resources.length > 0 && [...rawScopes].length > 240;
-  const scopes = trimText(rawScopes, 240);
+  const oauthScopesTruncated = [...rawScopes].length > MAX_OAUTH_SCOPES_CHARS;
+  const scopes = trimText(rawScopes, MAX_OAUTH_SCOPES_CHARS);
   let redirectHost = "";
   const redirectRaw = parsed.searchParams.get("redirect_uri");
   if (redirectRaw) {

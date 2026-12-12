@@ -183,6 +183,42 @@ test("parseSystemAuthTarget validates generic browser.action OAuth/consent targe
       error.code === "system_auth_target_invalid" &&
       error.status === 400,
   );
+
+  const longScopes = [
+    "https://www.googleapis.com/auth/gmail.readonly",
+    "https://www.googleapis.com/auth/calendar.readonly",
+    "https://www.googleapis.com/auth/drive.readonly",
+    "https://www.googleapis.com/auth/contacts.readonly",
+    "https://www.googleapis.com/auth/spreadsheets.readonly",
+    "https://www.googleapis.com/auth/cloud-platform",
+  ].join(" ");
+  assert.ok(longScopes.length > 240);
+  const longBrowser = parseSystemAuthTarget({
+    action_label: "Allow",
+    kind: "browser.action",
+    oauth_scopes: longScopes,
+    origin: "https://accounts.google.com",
+    page_title: "Sign in with Google",
+    path: "/o/oauth2/v2/auth",
+  });
+  assert.equal(longBrowser.kind, "browser.action");
+  assert.equal(longBrowser.oauth_scopes, longScopes);
+
+  assert.throws(
+    () =>
+      parseSystemAuthTarget({
+        action_label: "Allow",
+        kind: "browser.action",
+        oauth_scopes: "a".repeat(2049),
+        origin: "https://accounts.google.com",
+        page_title: "Too long",
+        path: "/o/oauth2/v2/auth",
+      }),
+    (error: unknown) =>
+      error instanceof GatewayHttpError &&
+      error.code === "text_invalid" &&
+      error.status === 400,
+  );
   assert.throws(
     () =>
       parseSystemAuthTarget({

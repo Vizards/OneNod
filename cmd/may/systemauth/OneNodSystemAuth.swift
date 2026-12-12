@@ -654,6 +654,7 @@ func sendSocketJSON(_ fd: Int32, _ dict: [String: Any]) {
 
 func saveSealedEnvelopeToOneNod(
     mayBin: String,
+    gatewayOrigin: String?,
     title: String,
     existingItemID: String?,
     env: SealedEnvelope
@@ -664,7 +665,10 @@ func saveSealedEnvelopeToOneNod(
     let envB64 = envJSON.base64EncodedString()
 
     let specData: Data
-    let mayArgs: [String]
+    var mayArgs: [String] = []
+    if let origin = gatewayOrigin, !origin.isEmpty {
+        mayArgs.append(contentsOf: ["--origin", origin])
+    }
     if let itemID = existingItemID, !itemID.isEmpty {
         let patchSpec: [String: Any] = [
             "operations": [
@@ -676,7 +680,7 @@ func saveSealedEnvelopeToOneNod(
             ]
         ]
         specData = try JSONSerialization.data(withJSONObject: patchSpec, options: [])
-        mayArgs = ["item", "patch", "--item", itemID, "--spec", "-"]
+        mayArgs.append(contentsOf: ["item", "patch", "--item", itemID, "--spec", "-"])
     } else {
         let spec: [String: Any] = [
             "category": "SecureNote",
@@ -715,7 +719,7 @@ func saveSealedEnvelopeToOneNod(
             ]
         ]
         specData = try JSONSerialization.data(withJSONObject: spec, options: [])
-        mayArgs = ["item", "create", "--spec", "-"]
+        mayArgs.append(contentsOf: ["item", "create", "--spec", "-"])
     }
 
     let p = Process()
@@ -741,10 +745,21 @@ func saveSealedEnvelopeToOneNod(
     return outStr.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
+func extractMayItemID(from mayOutput: String) -> String? {
+    guard let data = mayOutput.data(using: .utf8),
+          let obj = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+          let rawID = obj["item_id"] as? String else {
+        return nil
+    }
+    let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+}
+
 final class SealWindowController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let titleText: String
     let deviceID: String
     let mayBin: String
+    let gatewayOrigin: String?
     let existingItemID: String?
     let publicKey: P256.KeyAgreement.PublicKey
     let pendingRotatedKeyBlob: Data?
@@ -758,6 +773,7 @@ final class SealWindowController: NSObject, NSApplicationDelegate, NSWindowDeleg
         titleText: String,
         deviceID: String,
         mayBin: String,
+        gatewayOrigin: String?,
         existingItemID: String?,
         publicKey: P256.KeyAgreement.PublicKey,
         pendingRotatedKeyBlob: Data?
@@ -765,6 +781,7 @@ final class SealWindowController: NSObject, NSApplicationDelegate, NSWindowDeleg
         self.titleText = titleText
         self.deviceID = deviceID
         self.mayBin = mayBin
+        self.gatewayOrigin = gatewayOrigin
         self.existingItemID = existingItemID
         self.publicKey = publicKey
         self.pendingRotatedKeyBlob = pendingRotatedKeyBlob
@@ -849,10 +866,12 @@ final class SealWindowController: NSObject, NSApplicationDelegate, NSWindowDeleg
                 do {
                     let mayOut = try saveSealedEnvelopeToOneNod(
                         mayBin: self.mayBin,
+                        gatewayOrigin: self.gatewayOrigin,
                         title: self.titleText,
                         existingItemID: self.existingItemID,
                         env: env
                     )
+                    let savedItemID = extractMayItemID(from: mayOut) ?? self.existingItemID ?? ""
                     if let rotatedBlob = self.pendingRotatedKeyBlob {
                         try replaceSEKeyBlob(rotatedBlob)
                     }
@@ -870,7 +889,7 @@ final class SealWindowController: NSObject, NSApplicationDelegate, NSWindowDeleg
                         emitJSON(SealResult(
                             status: "sealed",
                             title: self.titleText,
-                            itemID: self.existingItemID ?? "",
+                            itemID: savedItemID,
                             rotatedKey: self.pendingRotatedKeyBlob != nil,
                             deviceID: env.deviceID,
                             hostUUID: env.hostUUID,
@@ -974,6 +993,7 @@ func cmdSealGUI(args: [String]) {
     var titleText = "OneNod System Auth — \(Host.current().localizedName ?? "Mac")"
     var deviceID = ""
     var mayBin = kDefaultMayPath
+    var gatewayOrigin: String? = nil
     var existingItemID: String? = nil
     var rotateKey = false
     var i = 0
@@ -982,6 +1002,7 @@ func cmdSealGUI(args: [String]) {
         case "--title": if i + 1 < args.count { titleText = args[i + 1]; i += 2 } else { i += 1 }
         case "--device-id": if i + 1 < args.count { deviceID = args[i + 1]; i += 2 } else { i += 1 }
         case "--may-bin": if i + 1 < args.count { mayBin = args[i + 1]; i += 2 } else { i += 1 }
+        case "--origin": if i + 1 < args.count { gatewayOrigin = args[i + 1]; i += 2 } else { i += 1 }
         case "--item": if i + 1 < args.count { existingItemID = args[i + 1]; i += 2 } else { i += 1 }
         case "--rotate-key": rotateKey = true; i += 1
         default: i += 1
@@ -1007,6 +1028,7 @@ func cmdSealGUI(args: [String]) {
             titleText: titleText,
             deviceID: deviceID,
             mayBin: mayBin,
+            gatewayOrigin: gatewayOrigin,
             existingItemID: existingItemID,
             publicKey: key.publicKey,
             pendingRotatedKeyBlob: pendingBlob

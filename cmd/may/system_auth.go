@@ -266,6 +266,9 @@ func runSystemAuthSeal(args []string, config cliConfig, deps dependencies) error
 		"--device-id", credential.DeviceID,
 		"--may-bin", mayBin,
 	}
+	if trimmedOrigin := strings.TrimSpace(config.origin); trimmedOrigin != "" {
+		openArgs = append(openArgs, "--origin", trimmedOrigin)
+	}
 	if trimmedItem := strings.TrimSpace(*itemID); trimmedItem != "" {
 		openArgs = append(openArgs, "--item", trimmedItem)
 	}

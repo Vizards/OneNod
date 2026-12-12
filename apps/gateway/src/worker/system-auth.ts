@@ -134,7 +134,7 @@ export function parseSystemAuthTarget(value: unknown): SystemAuthTarget {
         : { oauth_redirect_host: safeText(input.oauth_redirect_host, 160) }),
       ...(input.oauth_scopes === undefined
         ? {}
-        : { oauth_scopes: safeText(input.oauth_scopes, 240) }),
+        : { oauth_scopes: safeText(input.oauth_scopes, 2048) }),
       origin: originText,
       ...(input.page_summary === undefined
         ? {}

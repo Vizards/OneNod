@@ -97,8 +97,9 @@
       return cleanText(el.value || el.getAttribute("aria-label") || el.title || "", 120);
     }
     if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-      const labelText = el.labels && el.labels.length ? el.labels[0].innerText : "";
-      const closestLabel = !labelText && el.closest("label") ? el.closest("label").innerText : "";
+      const labelText = el.labels && el.labels.length ? extractSafeText(el.labels[0], 120) : "";
+      const parentLabel = !labelText ? el.closest("label") : null;
+      const closestLabel = parentLabel ? extractSafeText(parentLabel, 120) : "";
       return cleanText(
         labelText || closestLabel || el.getAttribute("aria-label") || el.placeholder || el.name || el.id || "",
         120
@@ -109,10 +110,15 @@
       const labelledText = labelledBy
         ? labelledBy
             .split(/\s+/)
-            .map((id) => document.getElementById(id)?.innerText || "")
+            .map((id) => {
+              const ref = document.getElementById(id);
+              return ref ? extractSafeText(ref, 120) : "";
+            })
+            .filter(Boolean)
             .join(" ")
         : "";
-      const closestLabel = !labelledText && el.closest("label") ? el.closest("label").innerText : "";
+      const parentLabel = !labelledText ? el.closest("label") : null;
+      const closestLabel = parentLabel ? extractSafeText(parentLabel, 120) : "";
       return cleanText(
         labelledText || closestLabel || el.getAttribute("aria-label") || el.getAttribute("data-placeholder") || el.title || el.id || "",
         120
