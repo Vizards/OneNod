@@ -84,39 +84,24 @@ export type Decision = "approve" | "reject";
 export type AuthorizationSource =
   | "beholder-authoritative"
   | "pwa-interactive"
+  // Retained for reading legacy historical activity rows; new remembered grants are no longer issued.
   | "remembered-grant"
   | "pending"
   | "unknown";
 
-export type SshAuthorizationDuration =
-  | "until-lock"
-  | "until-agent-quits"
-  | "4-hours"
-  | "12-hours"
-  | "24-hours";
-
-export type SecretAuthorizationDuration = Exclude<
-  SshAuthorizationDuration,
-  "until-agent-quits"
->;
-
 export interface DecisionOptionsRequest {
-  authorization_duration?: SshAuthorizationDuration;
   decision: Decision;
 }
 
 export type DecisionOptionsResponse = WebAuthnChallengeOptionsResponse;
 
 export interface DecisionVerifyRequest {
-  authorization_duration?: SshAuthorizationDuration;
   challenge_id: string;
   decision: Decision;
   response: WebAuthnJsonObject;
 }
 
 export interface DecisionVerifyResponse {
-  grant_id?: string;
-  grant_ids?: string[];
   ok: true;
   status: "approved" | "rejected";
 }
@@ -275,6 +260,43 @@ export interface SystemAuthChallenge {
 export type SystemAuthCheckResult =
   | { outcome: "cancelled" | "failed" }
   | { outcome: "answered"; proof: string };
+
+export type SystemAuthKind = "macos.dialog" | "macos.sudo";
+
+export interface SystemAuthDialogTarget {
+  initiator: string;
+  initiator_signing_id?: string;
+  initiator_team_id?: string;
+  initiator_verified?: boolean;
+  kind: "macos.dialog";
+  reason: string;
+  scope_summary?: string;
+}
+
+export interface SystemAuthSudoTarget {
+  command: string;
+  cwd?: string;
+  kind: "macos.sudo";
+  target_user?: string;
+}
+
+export type SystemAuthTarget = SystemAuthDialogTarget | SystemAuthSudoTarget;
+
+/** Interactive-only macOS system authentication or sudo request backed by a device-sealed Vault item. */
+export interface SystemAuthCreateRequest {
+  action: "system.auth";
+  client: ClientObservationRequest;
+  expected_version: number;
+  field_id: string;
+  idempotency_key: string;
+  item_id: string;
+  target: SystemAuthTarget;
+}
+
+export interface SystemAuthResultRequest {
+  detail?: string;
+  outcome: "completed" | "failed" | "cancelled";
+}
 
 export interface SecretReadCreateRequest {
   action: "secret.read";

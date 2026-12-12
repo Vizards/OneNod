@@ -67,9 +67,8 @@ file and therefore use their normal Gateway behavior after a rollback.
 
 `may system-auth check` exercises the approval channel without requesting a
 Vault item, command, account password, or administrator rights. Each check
-requires a fresh Passkey decision for a verified calling application. It
-does not create a remembered grant or establish prior approval of that
-application. The check uses neither the Executor nor local fallback.
+requires a fresh Passkey decision for a verified calling application. The check
+uses neither the Executor nor local fallback.
 
 The macOS CLI generates a temporary Secure Enclave P-256 key with
 device-only, when-unlocked access. It monitors console ownership and checks
@@ -91,6 +90,33 @@ independently attest how a requester created its key. A successful check
 does not authenticate the macOS user, prove permission to use a persistent
 key, approve another application's prompt or authorize a subsequent action.
 Never interpret it as an authentication token.
+
+### macOS system authentication and `sudo` (`system.auth`)
+
+`may system-auth` supports interactive, one-time Passkey approvals for macOS
+`LocalAuthentication` dialogs (`macos.dialog`) and `sudo` (`macos.sudo`)
+without exposing the Mac login password to Agents, the Gateway, or the
+Executor:
+
+- Each enrolled Mac holds its own non-exportable Secure Enclave P-256 key
+  (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`), persisted as an opaque
+  hardware key token in the login Keychain with an ACL restricted strictly to
+  the signed `OneNodSystemAuth.app` helper.
+- The 1Password `Agent` Vault stores only the device-sealed ciphertext envelope
+  (`onenod-system-auth-v1`) authenticated against the requester device ID,
+  hardware UUID, local UID/username, and key fingerprint. Other Macs, Agents,
+  the Gateway, and the Executor cannot decrypt it.
+- Every `system.auth` request requires a fresh interactive Passkey decision;
+  Beholder automated authority and manual local fallback are disabled for this
+  action. The Gateway keeps the request in `executing` after releasing the
+  ciphertext once and transitions to `consumed` or `error` only upon a
+  matching local receipt within the 30-second execution window; missing
+  receipts, Gateway lock, or requester revocation leave the outcome
+  `unknown` without automatic retry.
+- `OneNodSystemAuth.app` re-verifies console session unlock state and exact
+  AX dialog/process liveness immediately before decrypting in memory, writes
+  directly to the `AXSecureTextField` (never the clipboard) or `sudo` Askpass
+  pipe, and zeroes memory immediately.
 
 ### Optional Beholder authority
 

@@ -13,7 +13,7 @@ export function interruptSystemChecks(sql: SqlStorage, deviceId?: string): { id:
   const affected = sql.exec<{ id: string }>(
     `UPDATE requests SET status = 'error', error_code = 'execution_outcome_unknown',
        authorized_until = NULL
-     WHERE status = 'executing' AND action = 'system.auth.check'
+     WHERE status = 'executing' AND action IN ('system.auth.check', 'system.auth')
        AND (? IS NULL OR requester_device_id = ?) RETURNING id`,
     deviceId ?? null, deviceId ?? null,
   ).toArray();

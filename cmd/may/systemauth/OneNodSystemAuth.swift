@@ -1,0 +1,1092 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import CryptoKit
+import Darwin
+import Foundation
+import Security
+
+// MARK: - Constants & Models
+
+let kKeychainService = "dev.onenod.system-auth.se-key"
+let kKeychainAccount = "device-se-p256-v1"
+let kSealVersion = "onenod-system-auth-v1"
+let kLAUIAgentBundleID = "com.apple.LocalAuthentication.UIAgent"
+let kDefaultMayPath = (NSHomeDirectory() as NSString).appendingPathComponent(".onenod/bin/may")
+
+struct SealedEnvelope: Codable {
+    let version: String
+    let deviceID: String
+    let hostUUID: String
+    let uid: UInt32
+    let username: String
+    let keyFingerprint: String
+    let ephemeralPublicKeyB64: String
+    let combinedCiphertextB64: String
+    let createdAt: String
+}
+
+struct CallerInfo: Codable {
+    let pid: Int32
+    let path: String?
+    let signingID: String?
+    let teamID: String?
+    let validSignature: Bool
+}
+
+// MARK: - Utilities
+
+func logErr(_ msg: String) {
+    FileHandle.standardError.write(Data(("[OneNodSystemAuth] " + msg + "\n").utf8))
+}
+
+func emitJSON<T: Encodable>(_ value: T) {
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+    if let data = try? enc.encode(value), let str = String(data: data, encoding: .utf8) {
+        print(str)
+        fflush(stdout)
+    }
+}
+
+func hardwareUUID() -> String {
+    let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+    defer { if service != 0 { IOObjectRelease(service) } }
+    guard service != 0,
+          let prop = IORegistryEntryCreateCFProperty(service, kIOPlatformUUIDKey as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String else {
+        return "unknown-host"
+    }
+    return prop
+}
+
+func isUnlockedConsoleSession() -> (ok: Bool, detail: String) {
+    guard getuid() != 0 else {
+        return (false, "running as root is disallowed")
+    }
+    guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+        return (false, "CGSessionCopyCurrentDictionary unavailable")
+    }
+    let uid = info[kCGSessionUserIDKey as String] as? UInt32
+    let loginDone = info[kCGSessionLoginDoneKey as String] as? Bool ?? false
+    let onConsole = info[kCGSessionOnConsoleKey as String] as? Bool ?? false
+    let locked = info["CGSSessionScreenIsLocked"] as? Bool ?? false
+    if uid != getuid() {
+        return (false, "console uid mismatch (\(String(describing: uid)) != \(getuid()))")
+    }
+    if !loginDone || !onConsole {
+        return (false, "not active console session")
+    }
+    if locked {
+        return (false, "screen is locked")
+    }
+    return (true, "unlocked console session uid=\(getuid())")
+}
+
+func sha256Hex(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+func makeAAD(
+    deviceID: String,
+    hostUUID: String,
+    uid: UInt32,
+    username: String,
+    keyFingerprint: String,
+    ephPub: Data,
+    devPub: Data
+) -> Data {
+    var d = Data()
+    d.append(Data("\(kSealVersion)|\(deviceID)|\(hostUUID)|\(uid)|\(username)|\(keyFingerprint)|".utf8))
+    d.append(ephPub)
+    d.append(devPub)
+    return d
+}
+
+func zeroData(_ data: inout Data) {
+    data.withUnsafeMutableBytes { buf in
+        if let base = buf.baseAddress {
+            memset_s(base, buf.count, 0, buf.count)
+        }
+    }
+    data.removeAll(keepingCapacity: false)
+}
+
+// MARK: - Secure Enclave Persistence (Keychain ACL restricted strictly to self)
+
+enum KeyError: Error, CustomStringConvertible {
+    case seUnavailable
+    case keychainError(String, OSStatus)
+    case notFound
+    case cryptoError(String)
+
+    var description: String {
+        switch self {
+        case .seUnavailable: return "Secure Enclave is unavailable on this Mac"
+        case .keychainError(let op, let st):
+            let msg = SecCopyErrorMessageString(st, nil) as String? ?? "OSStatus \(st)"
+            return "Keychain \(op) failed (\(st)): \(msg)"
+        case .notFound: return "Device Secure Enclave key is not initialized (run init-key first)"
+        case .cryptoError(let s): return s
+        }
+    }
+}
+
+func loadSEKeyBlob() throws -> Data {
+    let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: kKeychainService,
+        kSecAttrAccount as String: kKeychainAccount,
+        kSecReturnData as String: true,
+        kSecMatchLimit as String: kSecMatchLimitOne,
+    ]
+    var item: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &item)
+    if status == errSecItemNotFound {
+        throw KeyError.notFound
+    }
+    guard status == errSecSuccess, let data = item as? Data else {
+        throw KeyError.keychainError("load", status)
+    }
+    return data
+}
+
+func saveSEKeyBlob(_ blob: Data) throws {
+    let delQuery: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: kKeychainService,
+        kSecAttrAccount as String: kKeychainAccount,
+    ]
+    SecItemDelete(delQuery as CFDictionary)
+
+    var trustedSelf: SecTrustedApplication?
+    let taStatus = SecTrustedApplicationCreateFromPath(nil, &trustedSelf)
+    var accessRef: SecAccess?
+    if taStatus == errSecSuccess, let trusted = trustedSelf {
+        let _ = SecAccessCreate("OneNod System Auth SE Key" as CFString, [trusted] as CFArray, &accessRef)
+    }
+
+    var addQuery: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: kKeychainService,
+        kSecAttrAccount as String: kKeychainAccount,
+        kSecAttrLabel as String: "OneNod System Auth Device SE Key",
+        kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        kSecValueData as String: blob,
+    ]
+    if let access = accessRef {
+        addQuery[kSecAttrAccess as String] = access
+    }
+    let status = SecItemAdd(addQuery as CFDictionary, nil)
+    guard status == errSecSuccess else {
+        throw KeyError.keychainError("save", status)
+    }
+}
+
+func initOrLoadSEKey(createIfMissing: Bool) throws -> SecureEnclave.P256.KeyAgreement.PrivateKey {
+    guard SecureEnclave.isAvailable else { throw KeyError.seUnavailable }
+    do {
+        let blob = try loadSEKeyBlob()
+        return try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: blob)
+    } catch KeyError.notFound {
+        guard createIfMissing else { throw KeyError.notFound }
+        var err: Unmanaged<CFError>?
+        guard let ac = SecAccessControlCreateWithFlags(
+            nil,
+            kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            [],
+            &err
+        ) else {
+            throw KeyError.cryptoError("SecAccessControlCreateWithFlags failed")
+        }
+        let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: ac)
+        try saveSEKeyBlob(key.dataRepresentation)
+        return key
+    }
+}
+
+func sealData(
+    _ secretBytes: Data,
+    deviceID: String,
+    using publicKey: P256.KeyAgreement.PublicKey
+) throws -> SealedEnvelope {
+    let host = hardwareUUID()
+    let uid = getuid()
+    let username = NSUserName()
+    let devPub = publicKey.x963Representation
+    let fp = sha256Hex(devPub)
+
+    let eph = P256.KeyAgreement.PrivateKey()
+    let ephPub = eph.publicKey.x963Representation
+    let shared = try eph.sharedSecretFromKeyAgreement(with: publicKey)
+    let aad = makeAAD(
+        deviceID: deviceID,
+        hostUUID: host,
+        uid: uid,
+        username: username,
+        keyFingerprint: fp,
+        ephPub: ephPub,
+        devPub: devPub
+    )
+    let sym = shared.hkdfDerivedSymmetricKey(
+        using: SHA256.self,
+        salt: Data(kSealVersion.utf8),
+        sharedInfo: aad,
+        outputByteCount: 32
+    )
+    let box = try AES.GCM.seal(secretBytes, using: sym, authenticating: aad)
+    guard let combined = box.combined else {
+        throw KeyError.cryptoError("AES.GCM.seal produced empty representation")
+    }
+    let iso = ISO8601DateFormatter()
+    return SealedEnvelope(
+        version: kSealVersion,
+        deviceID: deviceID,
+        hostUUID: host,
+        uid: uid,
+        username: username,
+        keyFingerprint: fp,
+        ephemeralPublicKeyB64: ephPub.base64EncodedString(),
+        combinedCiphertextB64: combined.base64EncodedString(),
+        createdAt: iso.string(from: Date())
+    )
+}
+
+func decodeEnvelopeString(_ raw: String) throws -> SealedEnvelope {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let jsonData: Data
+    if let b64 = Data(base64Encoded: trimmed) {
+        jsonData = b64
+    } else {
+        jsonData = Data(trimmed.utf8)
+    }
+    return try JSONDecoder().decode(SealedEnvelope.self, from: jsonData)
+}
+
+func unsealToData(
+    _ env: SealedEnvelope,
+    expectedDeviceID: String,
+    using privateKey: SecureEnclave.P256.KeyAgreement.PrivateKey
+) throws -> Data {
+    let session = isUnlockedConsoleSession()
+    guard session.ok else {
+        throw KeyError.cryptoError("Refusing to unseal: \(session.detail)")
+    }
+    guard env.version == kSealVersion else {
+        throw KeyError.cryptoError("Unsupported envelope version: \(env.version)")
+    }
+    if !expectedDeviceID.isEmpty && env.deviceID != expectedDeviceID {
+        throw KeyError.cryptoError("Requester device ID mismatch")
+    }
+    let host = hardwareUUID()
+    guard env.hostUUID == host else {
+        throw KeyError.cryptoError("Device hardware UUID mismatch")
+    }
+    guard env.uid == getuid(), env.username == NSUserName() else {
+        throw KeyError.cryptoError("Local account mismatch")
+    }
+    let devPub = privateKey.publicKey.x963Representation
+    let fp = sha256Hex(devPub)
+    guard env.keyFingerprint == fp else {
+        throw KeyError.cryptoError("Device key fingerprint mismatch")
+    }
+    guard let ephPubData = Data(base64Encoded: env.ephemeralPublicKeyB64),
+          let combinedData = Data(base64Encoded: env.combinedCiphertextB64) else {
+        throw KeyError.cryptoError("Invalid base64 in sealed envelope")
+    }
+    let ephPub = try P256.KeyAgreement.PublicKey(x963Representation: ephPubData)
+    let shared = try privateKey.sharedSecretFromKeyAgreement(with: ephPub)
+    let aad = makeAAD(
+        deviceID: env.deviceID,
+        hostUUID: host,
+        uid: env.uid,
+        username: env.username,
+        keyFingerprint: fp,
+        ephPub: ephPubData,
+        devPub: devPub
+    )
+    let sym = shared.hkdfDerivedSymmetricKey(
+        using: SHA256.self,
+        salt: Data(kSealVersion.utf8),
+        sharedInfo: aad,
+        outputByteCount: 32
+    )
+    let box = try AES.GCM.SealedBox(combined: combinedData)
+    return try AES.GCM.open(box, using: sym, authenticating: aad)
+}
+
+// MARK: - Code Signing Inspection
+
+func inspectPID(_ pid: Int32) -> CallerInfo {
+    var pathBuf = [CChar](repeating: 0, count: 4096)
+    let pathLen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+    let path = pathLen > 0 ? String(cString: pathBuf) : nil
+
+    let attrs: [String: Any] = [kSecGuestAttributePid as String: NSNumber(value: pid)]
+    var code: SecCode?
+    guard SecCodeCopyGuestWithAttributes(nil, attrs as CFDictionary, [], &code) == errSecSuccess,
+          let secCode = code else {
+        return CallerInfo(pid: pid, path: path, signingID: nil, teamID: nil, validSignature: false)
+    }
+    let valid = SecCodeCheckValidity(secCode, SecCSFlags(), nil) == errSecSuccess
+    var staticCode: SecStaticCode?
+    var signingID: String?
+    var teamID: String?
+    if SecCodeCopyStaticCode(secCode, [], &staticCode) == errSecSuccess, let sc = staticCode {
+        var infoCF: CFDictionary?
+        if SecCodeCopySigningInformation(sc, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
+           let dict = infoCF as? [String: Any] {
+            signingID = dict[kSecCodeInfoIdentifier as String] as? String
+            teamID = dict[kSecCodeInfoTeamIdentifier as String] as? String
+        }
+    }
+    return CallerInfo(pid: pid, path: path, signingID: signingID, teamID: teamID, validSignature: valid)
+}
+
+// MARK: - Accessibility Helpers
+
+func axAttr<T>(_ el: AXUIElement, _ name: String) -> T? {
+    var val: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(el, name as CFString, &val)
+    guard err == .success, let v = val as? T else { return nil }
+    return v
+}
+
+func axString(_ el: AXUIElement, _ name: String) -> String? {
+    axAttr(el, name)
+}
+
+func axChildren(_ el: AXUIElement) -> [AXUIElement] {
+    axAttr(el, kAXChildrenAttribute) ?? []
+}
+
+func axIsSettable(_ el: AXUIElement, _ name: String) -> Bool {
+    var settable: DarwinBoolean = false
+    let err = AXUIElementIsAttributeSettable(el, name as CFString, &settable)
+    return err == .success && settable.boolValue
+}
+
+func axIsAlive(_ el: AXUIElement) -> Bool {
+    var val: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &val)
+    return err == .success
+}
+
+struct LADialogMatch {
+    let uiAgentPID: pid_t
+    let window: AXUIElement
+    let secureField: AXUIElement
+    let confirmButton: AXUIElement?
+    let title: String
+    let staticTexts: [String]
+}
+
+func findLADialog() -> LADialogMatch? {
+    let apps = NSRunningApplication.runningApplications(withBundleIdentifier: kLAUIAgentBundleID)
+    for app in apps {
+        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        let windows: [AXUIElement] = axAttr(appEl, kAXWindowsAttribute) ?? []
+        for win in windows {
+            var secureFields: [AXUIElement] = []
+            var buttons: [AXUIElement] = []
+            var texts: [String] = []
+            var queue: [AXUIElement] = [win]
+            while !queue.isEmpty {
+                let cur = queue.removeFirst()
+                let role = axString(cur, kAXRoleAttribute) ?? ""
+                let subrole = axString(cur, kAXSubroleAttribute) ?? ""
+                if role == kAXTextFieldRole && subrole == kAXSecureTextFieldSubrole {
+                    secureFields.append(cur)
+                } else if role == kAXButtonRole {
+                    buttons.append(cur)
+                } else if role == kAXStaticTextRole {
+                    if let t = axString(cur, kAXValueAttribute), !t.isEmpty {
+                        texts.append(t)
+                    }
+                }
+                queue.append(contentsOf: axChildren(cur))
+            }
+            if secureFields.count == 1 && axIsSettable(secureFields[0], kAXValueAttribute) {
+                var confirmBtn: AXUIElement? = axAttr(win, kAXDefaultButtonAttribute)
+                if confirmBtn == nil {
+                    let okTitles = ["好", "OK", "确定", "解锁", "Unlock", "使用密码", "Use Password", "允许", "Allow"]
+                    confirmBtn = buttons.first { btn in
+                        let t = axString(btn, kAXTitleAttribute) ?? ""
+                        return okTitles.contains(t)
+                    }
+                }
+                let winTitle = axString(win, kAXTitleAttribute) ?? texts.first ?? "macOS System Authentication"
+                return LADialogMatch(
+                    uiAgentPID: app.processIdentifier,
+                    window: win,
+                    secureField: secureFields[0],
+                    confirmButton: confirmBtn,
+                    title: winTitle,
+                    staticTexts: texts
+                )
+            }
+        }
+    }
+    return nil
+}
+
+// MARK: - Live Log Stream for LA Caller PID Detection
+
+final class LACallerTracker {
+    private let lock = NSLock()
+    private var proc: Process?
+    private var recentPIDs: [(Date, Int32)] = []
+
+    func start() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/log")
+        p.arguments = [
+            "stream",
+            "--style", "compact",
+            "--level", "debug",
+            "--predicate",
+            "subsystem == \"com.apple.LocalAuthentication\" OR process == \"coreauthd\""
+        ]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+
+        let regex = try? NSRegularExpression(pattern: #"(?:pid[=:\s]+|caller[:\s]+|client\s+pid[:\s]+|\[pid:)(\d+)"#, options: [.caseInsensitive])
+        let selfPID = getpid()
+
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
+            let data = fh.availableData
+            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+            for lineSub in text.split(separator: "\n") {
+                let line = String(lineSub)
+                if line.contains("evaluatePolicy") || line.contains("ACM") || line.contains("Mechanism") || line.contains("Client") || line.contains("LAContext") || line.contains("pid") {
+                    let ns = line as NSString
+                    if let matches = regex?.matches(in: line, range: NSRange(location: 0, length: ns.length)) {
+                        for m in matches {
+                            if m.numberOfRanges >= 2, let pid = Int32(ns.substring(with: m.range(at: 1))), pid > 1, pid != selfPID {
+                                self?.record(pid: pid)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        try? p.run()
+        self.proc = p
+    }
+
+    private func record(pid: Int32) {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        recentPIDs.append((now, pid))
+        recentPIDs.removeAll { now.timeIntervalSince($0.0) > 15 }
+    }
+
+    func latestCaller() -> CallerInfo? {
+        lock.lock()
+        let copy = recentPIDs
+        lock.unlock()
+        var seen = Set<Int32>()
+        for (_, pid) in copy.reversed() {
+            if seen.insert(pid).inserted {
+                let info = inspectPID(pid)
+                if let p = info.path,
+                   !p.contains("LocalAuthentication.UIAgent"),
+                   !p.contains("coreautha"),
+                   !p.contains("coreauthd") {
+                    return info
+                }
+            }
+        }
+        return nil
+    }
+
+    func stop() {
+        proc?.terminate()
+        proc = nil
+    }
+}
+
+func inferScopeSummary(initiator: String, texts: [String]) -> String? {
+    let joined = ([initiator] + texts).joined(separator: " ")
+    if joined.lowercased().contains("authcenter") {
+        return "Authorizes the calling host application instance to use authcenter (up to 72 hours)."
+    }
+    return nil
+}
+
+// MARK: - Unix Domain Socket Helper
+
+func connectUnixSocket(path: String) throws -> Int32 {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else {
+        throw KeyError.cryptoError("socket() failed: \(errno)")
+    }
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let bytes = path.utf8CString
+    guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
+        close(fd)
+        throw KeyError.cryptoError("Unix socket path too long")
+    }
+    withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+        ptr.withMemoryRebound(to: CChar.self, capacity: bytes.count) { dst in
+            for i in 0..<bytes.count { dst[i] = bytes[i] }
+        }
+    }
+    let len = socklen_t(MemoryLayout<sockaddr_un>.size)
+    let rc = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            connect(fd, sa, len)
+        }
+    }
+    guard rc == 0 else {
+        let e = errno
+        close(fd)
+        throw KeyError.cryptoError("connect(\(path)) failed: \(e)")
+    }
+    return fd
+}
+
+func sendSocketJSON(_ fd: Int32, _ dict: [String: Any]) {
+    guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]) else { return }
+    var payload = data
+    payload.append(0x0A)
+    payload.withUnsafeBytes { buf in
+        guard let base = buf.baseAddress else { return }
+        var sent = 0
+        while sent < buf.count {
+            let n = write(fd, base.advanced(by: sent), buf.count - sent)
+            if n <= 0 { break }
+            sent += n
+        }
+    }
+}
+
+// MARK: - GUI Seal Window
+
+func saveSealedEnvelopeToOneNod(mayBin: String, title: String, env: SealedEnvelope) throws -> String {
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.sortedKeys]
+    let envJSON = try enc.encode(env)
+    let envB64 = envJSON.base64EncodedString()
+
+    let spec: [String: Any] = [
+        "category": "SecureNote",
+        "title": title,
+        "fields": [
+            [
+                "field_id": "sealed_envelope",
+                "field_type": "Concealed",
+                "label": "Sealed Envelope",
+                "value": envB64
+            ],
+            [
+                "field_id": "device_id",
+                "field_type": "Text",
+                "label": "Requester Device ID",
+                "value": env.deviceID
+            ],
+            [
+                "field_id": "host_uuid",
+                "field_type": "Text",
+                "label": "Host UUID",
+                "value": env.hostUUID
+            ],
+            [
+                "field_id": "key_fingerprint",
+                "field_type": "Text",
+                "label": "Key Fingerprint",
+                "value": env.keyFingerprint
+            ],
+            [
+                "field_id": "format_version",
+                "field_type": "Text",
+                "label": "Format Version",
+                "value": env.version
+            ]
+        ]
+    ]
+    let specData = try JSONSerialization.data(withJSONObject: spec, options: [])
+
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: mayBin)
+    p.arguments = ["item", "create", "--spec", "-"]
+    let inPipe = Pipe()
+    let outPipe = Pipe()
+    let errPipe = Pipe()
+    p.standardInput = inPipe
+    p.standardOutput = outPipe
+    p.standardError = errPipe
+    try p.run()
+    inPipe.fileHandleForWriting.write(specData)
+    inPipe.fileHandleForWriting.closeFile()
+    p.waitUntilExit()
+
+    let outStr = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    guard p.terminationStatus == 0 else {
+        throw KeyError.cryptoError("may item create failed (exit \(p.terminationStatus)): \(errStr.trimmingCharacters(in: .whitespacesAndNewlines))")
+    }
+    return outStr.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+final class SealWindowController: NSObject, NSApplicationDelegate {
+    let titleText: String
+    let deviceID: String
+    let mayBin: String
+    let publicKey: P256.KeyAgreement.PublicKey
+    var window: NSWindow!
+    var field: NSSecureTextField!
+    var statusLabel: NSTextField!
+    var okBtn: NSButton!
+    var exitCode: Int32 = 1
+
+    init(titleText: String, deviceID: String, mayBin: String, publicKey: P256.KeyAgreement.PublicKey) {
+        self.titleText = titleText
+        self.deviceID = deviceID
+        self.mayBin = mayBin
+        self.publicKey = publicKey
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let rect = NSRect(x: 0, y: 0, width: 490, height: 210)
+        window = NSWindow(
+            contentRect: rect,
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "OneNod — Seal Mac System Password"
+        window.center()
+        window.level = .floating
+
+        let content = NSView(frame: rect)
+        let desc = "Enter this Mac's login password.\nIt is encrypted immediately with this Mac's Secure Enclave public key and saved as ciphertext in 1Password Agent Vault (“\(titleText)”). Plaintext never touches disk, terminal, or any Agent."
+        let lbl = NSTextField(wrappingLabelWithString: desc)
+        lbl.frame = NSRect(x: 20, y: 120, width: 450, height: 72)
+        content.addSubview(lbl)
+
+        field = NSSecureTextField(frame: NSRect(x: 20, y: 80, width: 450, height: 26))
+        field.placeholderString = "Mac login password"
+        field.target = self
+        field.action = #selector(onSeal)
+        content.addSubview(field)
+
+        statusLabel = NSTextField(labelWithString: "Key: \(sha256Hex(publicKey.x963Representation).prefix(16))... · Device: \(deviceID.prefix(8))...")
+        statusLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.frame = NSRect(x: 20, y: 50, width: 450, height: 18)
+        content.addSubview(statusLabel)
+
+        let cancelBtn = NSButton(title: "Cancel", target: self, action: #selector(onCancel))
+        cancelBtn.frame = NSRect(x: 240, y: 14, width: 90, height: 28)
+        content.addSubview(cancelBtn)
+
+        okBtn = NSButton(title: "Seal & Save", target: self, action: #selector(onSeal))
+        okBtn.keyEquivalent = "\r"
+        okBtn.frame = NSRect(x: 340, y: 14, width: 130, height: 28)
+        content.addSubview(okBtn)
+
+        window.contentView = content
+        window.makeKeyAndOrderFront(nil)
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeFirstResponder(field)
+    }
+
+    @objc func onCancel() {
+        field.stringValue = ""
+        exitCode = 1
+        NSApp.terminate(nil)
+    }
+
+    @objc func onSeal() {
+        var pw = field.stringValue
+        field.stringValue = ""
+        guard !pw.isEmpty else {
+            statusLabel.stringValue = "Password cannot be empty."
+            return
+        }
+        var raw = Data(pw.utf8)
+        pw = ""
+        do {
+            let env = try sealData(raw, deviceID: deviceID, using: publicKey)
+            zeroData(&raw)
+            okBtn.isEnabled = false
+            field.isEnabled = false
+            statusLabel.stringValue = "Encrypted locally! Approve item creation on your phone..."
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let mayOut = try saveSealedEnvelopeToOneNod(
+                        mayBin: self.mayBin,
+                        title: self.titleText,
+                        env: env
+                    )
+                    DispatchQueue.main.async {
+                        emitJSON([
+                            "status": "sealed",
+                            "title": self.titleText,
+                            "deviceID": env.deviceID,
+                            "hostUUID": env.hostUUID,
+                            "keyFingerprint": env.keyFingerprint,
+                            "mayOutput": mayOut
+                        ])
+                        self.exitCode = 0
+                        NSApp.terminate(nil)
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        logErr("Save to OneNod failed: \(error)")
+                        self.statusLabel.stringValue = "Failed: \(error)"
+                        self.okBtn.isEnabled = true
+                        self.field.isEnabled = true
+                    }
+                }
+            }
+        } catch {
+            zeroData(&raw)
+            logErr("Seal failed: \(error)")
+            exitCode = 2
+            NSApp.terminate(nil)
+        }
+    }
+}
+
+// MARK: - Subcommands
+
+func cmdStatus() {
+    struct StatusReport: Codable {
+        let bundleID: String?
+        let executablePath: String
+        let axTrusted: Bool
+        let secureEnclaveAvailable: Bool
+        let consoleUnlocked: Bool
+        let consoleDetail: String
+        let hostUUID: String
+        let uid: UInt32
+        let username: String
+        let keyInitialized: Bool
+        let keyFingerprint: String?
+        let selfCodeInfo: CallerInfo
+    }
+    let session = isUnlockedConsoleSession()
+    var keyInit = false
+    var fp: String? = nil
+    if let k = try? initOrLoadSEKey(createIfMissing: false) {
+        keyInit = true
+        fp = sha256Hex(k.publicKey.x963Representation)
+    }
+    emitJSON(StatusReport(
+        bundleID: Bundle.main.bundleIdentifier,
+        executablePath: CommandLine.arguments[0],
+        axTrusted: AXIsProcessTrusted(),
+        secureEnclaveAvailable: SecureEnclave.isAvailable,
+        consoleUnlocked: session.ok,
+        consoleDetail: session.detail,
+        hostUUID: hardwareUUID(),
+        uid: getuid(),
+        username: NSUserName(),
+        keyInitialized: keyInit,
+        keyFingerprint: fp,
+        selfCodeInfo: inspectPID(getpid())
+    ))
+}
+
+func cmdRequestAX() {
+    let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+    let trusted = AXIsProcessTrustedWithOptions(opts)
+    emitJSON(["axTrusted": trusted])
+}
+
+func cmdInitKey() {
+    do {
+        let key = try initOrLoadSEKey(createIfMissing: true)
+        let pub = key.publicKey.x963Representation
+        emitJSON([
+            "status": "ready",
+            "hostUUID": hardwareUUID(),
+            "keyFingerprint": sha256Hex(pub),
+            "publicKeyX963B64": pub.base64EncodedString()
+        ])
+    } catch {
+        logErr("init-key failed: \(error)")
+        exit(1)
+    }
+}
+
+func cmdSealGUI(args: [String]) {
+    var titleText = "OneNod System Auth — \(Host.current().localizedName ?? "Mac")"
+    var deviceID = ""
+    var mayBin = kDefaultMayPath
+    var i = 0
+    while i < args.count {
+        switch args[i] {
+        case "--title": if i + 1 < args.count { titleText = args[i + 1]; i += 2 } else { i += 1 }
+        case "--device-id": if i + 1 < args.count { deviceID = args[i + 1]; i += 2 } else { i += 1 }
+        case "--may-bin": if i + 1 < args.count { mayBin = args[i + 1]; i += 2 } else { i += 1 }
+        default: i += 1
+        }
+    }
+    guard !deviceID.isEmpty else {
+        logErr("Missing --device-id")
+        exit(2)
+    }
+    do {
+        let key = try initOrLoadSEKey(createIfMissing: true)
+        let app = NSApplication.shared
+        let delegate = SealWindowController(
+            titleText: titleText,
+            deviceID: deviceID,
+            mayBin: mayBin,
+            publicKey: key.publicKey
+        )
+        app.delegate = delegate
+        app.run()
+        exit(delegate.exitCode)
+    } catch {
+        logErr("seal-gui failed: \(error)")
+        exit(1)
+    }
+}
+
+func cmdDialogSession(args: [String]) {
+    var socketPath = ""
+    var reasonContains: String? = nil
+    var timeoutSec = 30.0
+    var i = 0
+    while i < args.count {
+        switch args[i] {
+        case "--socket": if i + 1 < args.count { socketPath = args[i + 1]; i += 2 } else { i += 1 }
+        case "--reason-contains": if i + 1 < args.count { reasonContains = args[i + 1]; i += 2 } else { i += 1 }
+        case "--timeout": if i + 1 < args.count { timeoutSec = Double(args[i + 1]) ?? 30.0; i += 2 } else { i += 1 }
+        default: i += 1
+        }
+    }
+    guard !socketPath.isEmpty else {
+        logErr("Missing --socket <path>")
+        exit(2)
+    }
+    let fd: Int32
+    do {
+        fd = try connectUnixSocket(path: socketPath)
+    } catch {
+        logErr("Socket connect error: \(error)")
+        exit(1)
+    }
+    defer { close(fd) }
+
+    guard AXIsProcessTrusted() else {
+        sendSocketJSON(fd, ["event": "error", "error": "accessibility_permission_missing"])
+        exit(1)
+    }
+    let session0 = isUnlockedConsoleSession()
+    guard session0.ok else {
+        sendSocketJSON(fd, ["event": "error", "error": "console_session_locked"])
+        exit(1)
+    }
+
+    let tracker = LACallerTracker()
+    tracker.start()
+    defer { tracker.stop() }
+
+    let waitDeadline = Date().addingTimeInterval(timeoutSec)
+    var matched: LADialogMatch? = nil
+    while Date() < waitDeadline {
+        if let m = findLADialog() {
+            let joined = m.staticTexts.joined(separator: " ")
+            if let sub = reasonContains, !sub.isEmpty, !joined.contains(sub) {
+                Thread.sleep(forTimeInterval: 0.1)
+                continue
+            }
+            matched = m
+            break
+        }
+        Thread.sleep(forTimeInterval: 0.1)
+    }
+    guard let dialog = matched else {
+        sendSocketJSON(fd, ["event": "error", "error": "dialog_not_found"])
+        exit(1)
+    }
+
+    let caller = tracker.latestCaller()
+    let initiator = dialog.title.isEmpty ? (caller?.signingID ?? "macOS") : dialog.title
+    let reasonText = dialog.staticTexts.count > 1
+        ? dialog.staticTexts.dropFirst().joined(separator: " ")
+        : (dialog.staticTexts.first ?? initiator)
+    let scopeSummary = inferScopeSummary(initiator: initiator, texts: dialog.staticTexts)
+
+    var observedEvent: [String: Any] = [
+        "event": "dialog_observed",
+        "initiator": initiator,
+        "reason": reasonText,
+        "ui_agent_pid": Int(dialog.uiAgentPID)
+    ]
+    if let s = scopeSummary { observedEvent["scope_summary"] = s }
+    if let c = caller {
+        observedEvent["caller_pid"] = Int(c.pid)
+        observedEvent["initiator_verified"] = c.validSignature
+        if let sid = c.signingID { observedEvent["initiator_signing_id"] = sid }
+        if let tid = c.teamID { observedEvent["initiator_team_id"] = tid }
+    }
+    sendSocketJSON(fd, observedEvent)
+
+    // Monitor dialog liveness while waiting for may's command over socket
+    let flags = fcntl(fd, F_GETFL, 0)
+    _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+
+    var buffer = Data()
+    var readChunk = [UInt8](repeating: 0, count: 4096)
+    let commandDeadline = Date().addingTimeInterval(150.0)
+
+    while Date() < commandDeadline {
+        let sess = isUnlockedConsoleSession()
+        if !sess.ok || !axIsAlive(dialog.window) || !axIsAlive(dialog.secureField) {
+            sendSocketJSON(fd, ["event": "dialog_lost", "reason": sess.ok ? "dialog_closed" : "session_locked"])
+            exit(0)
+        }
+        let n = read(fd, &readChunk, readChunk.count)
+        if n > 0 {
+            buffer.append(readChunk, count: n)
+            if let nlIdx = buffer.firstIndex(of: 0x0A) {
+                let lineData = buffer.subdata(in: 0..<nlIdx)
+                guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                      let cmd = obj["cmd"] as? String else {
+                    sendSocketJSON(fd, ["event": "error", "error": "invalid_command"])
+                    exit(1)
+                }
+                if cmd == "cancel" {
+                    exit(0)
+                }
+                if cmd == "unseal_and_fill" {
+                    guard let envStr = obj["envelope"] as? String else {
+                        sendSocketJSON(fd, ["event": "filled", "ok": false, "error": "missing_envelope"])
+                        exit(1)
+                    }
+                    let expectedDeviceID = obj["device_id"] as? String ?? ""
+                    // Final liveness & console session check immediately before decrypting
+                    let finalSession = isUnlockedConsoleSession()
+                    guard finalSession.ok,
+                          axIsAlive(dialog.window),
+                          axIsAlive(dialog.secureField),
+                          axIsSettable(dialog.secureField, kAXValueAttribute) else {
+                        sendSocketJSON(fd, ["event": "filled", "ok": false, "error": "dialog_or_session_invalidated"])
+                        exit(1)
+                    }
+                    do {
+                        let envelope = try decodeEnvelopeString(envStr)
+                        let key = try initOrLoadSEKey(createIfMissing: false)
+                        var secretBytes = try unsealToData(envelope, expectedDeviceID: expectedDeviceID, using: key)
+                        defer { zeroData(&secretBytes) }
+                        guard var secretStr = String(data: secretBytes, encoding: .utf8) else {
+                            throw KeyError.cryptoError("non_utf8_secret")
+                        }
+                        defer { secretStr = "" }
+
+                        let setErr = AXUIElementSetAttributeValue(
+                            dialog.secureField,
+                            kAXValueAttribute as CFString,
+                            secretStr as CFTypeRef
+                        )
+                        guard setErr == .success else {
+                            sendSocketJSON(fd, ["event": "filled", "ok": false, "error": "ax_set_failed_\(setErr.rawValue)"])
+                            exit(1)
+                        }
+                        Thread.sleep(forTimeInterval: 0.08)
+                        var submitErr: AXError = .failure
+                        if let btn = dialog.confirmButton {
+                            submitErr = AXUIElementPerformAction(btn, kAXPressAction as CFString)
+                        } else {
+                            submitErr = AXUIElementPerformAction(dialog.secureField, kAXConfirmAction as CFString)
+                        }
+                        let closeDeadline = Date().addingTimeInterval(5.0)
+                        var closed = false
+                        while Date() < closeDeadline {
+                            if !axIsAlive(dialog.secureField) || !axIsAlive(dialog.window) {
+                                closed = true
+                                break
+                            }
+                            Thread.sleep(forTimeInterval: 0.1)
+                        }
+                        sendSocketJSON(fd, [
+                            "event": "filled",
+                            "ok": submitErr == .success && closed,
+                            "dialog_closed": closed,
+                            "submit_ax_error": Int(submitErr.rawValue)
+                        ])
+                        exit(submitErr == .success && closed ? 0 : 1)
+                    } catch {
+                        sendSocketJSON(fd, ["event": "filled", "ok": false, "error": "\(error)"])
+                        exit(1)
+                    }
+                }
+            }
+        } else if n == 0 {
+            // Peer closed connection
+            exit(0)
+        } else if errno != EAGAIN && errno != EWOULDBLOCK {
+            exit(1)
+        }
+        Thread.sleep(forTimeInterval: 0.1)
+    }
+    sendSocketJSON(fd, ["event": "dialog_lost", "reason": "timeout"])
+    exit(1)
+}
+
+func cmdSudoUnseal(args: [String]) {
+    var expectedDeviceID = ""
+    var i = 0
+    while i < args.count {
+        if args[i] == "--device-id", i + 1 < args.count {
+            expectedDeviceID = args[i + 1]; i += 2
+        } else {
+            i += 1
+        }
+    }
+    let session = isUnlockedConsoleSession()
+    guard session.ok else {
+        logErr("Refusing sudo unseal: \(session.detail)")
+        exit(1)
+    }
+    let rawData = FileHandle.standardInput.readDataToEndOfFile()
+    guard let rawStr = String(data: rawData, encoding: .utf8), !rawStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        logErr("Empty sealed envelope on stdin")
+        exit(1)
+    }
+    do {
+        let envelope = try decodeEnvelopeString(rawStr)
+        let key = try initOrLoadSEKey(createIfMissing: false)
+        var secretBytes = try unsealToData(envelope, expectedDeviceID: expectedDeviceID, using: key)
+        defer { zeroData(&secretBytes) }
+        FileHandle.standardOutput.write(secretBytes)
+        FileHandle.standardOutput.write(Data([0x0A]))
+        exit(0)
+    } catch {
+        logErr("sudo-unseal failed: \(error)")
+        exit(1)
+    }
+}
+
+// MARK: - Entry Point
+
+let rawArgs = Array(CommandLine.arguments.dropFirst())
+let cmd = rawArgs.first ?? "status"
+let rest = Array(rawArgs.dropFirst())
+
+switch cmd {
+case "status":
+    cmdStatus()
+case "request-ax":
+    cmdRequestAX()
+case "init-key":
+    cmdInitKey()
+case "seal-gui":
+    cmdSealGUI(args: rest)
+case "dialog-session":
+    cmdDialogSession(args: rest)
+case "sudo-unseal":
+    cmdSudoUnseal(args: rest)
+default:
+    logErr("Unknown subcommand: \(cmd)")
+    exit(2)
+}

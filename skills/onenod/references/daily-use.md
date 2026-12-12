@@ -17,33 +17,37 @@ operation proves the private Executor path.
   by stdin or a private file rather than argv.
 - Use `may agent status` and `may agent refresh` after SSH Key items change.
 
-When an approver remembers a secret or SSH approval, treat it as authorization
-for every task and session in the displayed application on that requester Mac.
-It is never evidence that only the current Agent task was approved. Secret
-grants cover one exact item field and version; SSH grants cover one exact key
-and version. Do not assume another field, key, application, or requester is
-authorized. If OneNod cannot verify the caller through the helper's live macOS
-code-identity chain, that caller is intentionally limited to one-time approval;
-do not try to obtain a duration grant by renaming a process or changing paths.
+Every human Passkey approval is one-time for the exact requested item, field,
+version, key, or system-auth request; remembered duration grants have been
+retired. Do not try to bypass caller verification by renaming a process or
+changing paths.
 
 These are stable command families, not a replacement for command-specific
 help. Do not translate an arbitrary `op` command into a presumed `may`
 equivalent.
 
-## One-time Mac check
+## macOS system authentication and `sudo`
 
-If the installed `may system-auth check --help` lists the diagnostic and the
-Gateway supports it, use `may system-auth check` to investigate a Mac approval
-round trip. It requires an unlocked Mac, a verified calling application
-and a fresh Passkey decision. Match the device, application and eight-character
-code with the request before approving. The code identifies the check and
-cannot authorize it.
+When the installed `may system-auth --help` supports `dialog` and `sudo` and
+the local `OneNodSystemAuth.app` helper is set up with a device-sealed item in
+the `Agent` Vault:
 
-Report the final result from the CLI or Activity. Approval alone leaves the
-check incomplete. If the result is unknown, do not retry automatically.
-A verified challenge gives no application access, macOS login or administrator
-rights. The check accepts no credential, Vault item or command. Do not add
-a Mac password to run it.
+- Use `may system-auth status` to inspect Accessibility permission, Secure
+  Enclave availability, and device key status.
+- Use `may system-auth seal` to seal a Mac login password in the native secure
+  dialog directly into the `Agent` Vault as device-bound ciphertext. Never pass
+  or log a Mac login password in shell arguments or Agent output.
+- Use `may system-auth dialog` to approve and complete an active macOS
+  `LocalAuthentication` dialog (such as `authcenter-platform`) with a single
+  interactive Passkey approval on the approver device.
+- Use `may system-auth sudo -- <command...>` to run `sudo -A` with the exact
+  command shown on the approval card.
+- Use `may system-auth check` for the passwordless diagnostic round-trip check
+  that exercises the approval channel without Vault access or privileges.
+
+Report the final result from the CLI or Activity. Approval alone does not prove
+local completion; if the outcome is `unknown`, check Activity and never retry
+automatically.
 
 ## Configured shell plugins
 

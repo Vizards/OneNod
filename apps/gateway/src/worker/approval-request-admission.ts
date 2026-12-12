@@ -1,7 +1,6 @@
 import {
   canonicalJsonSha256Base64Url,
   decodeBase64Url,
-  type ApplicationAuthorizationScopeRequest,
   type BeholderAuthorizationRequest,
   type CatalogItemRequest,
   type CatalogSearchRequest,
@@ -10,9 +9,16 @@ import {
   type SecretReadCreateRequest,
   type SshSignCreateRequest,
   type SystemAuthCheckCreateRequest,
+  type SystemAuthCreateRequest,
 } from "@onenod/protocol";
 
 import { sealSystemCheck } from "./system-auth-check.js";
+import {
+  encodeSystemAuthOperationSummary,
+  parseSystemAuthTarget,
+  systemAuthFieldLabel,
+  systemAuthTitle,
+} from "./system-auth.js";
 import { ownedBytes } from "../shared/owned-bytes.js";
 import {
   type CatalogExecutorItem,
@@ -22,10 +28,6 @@ import {
   mutationExecutorBody,
   parseItemMutationRequest,
 } from "./item-mutation.js";
-import {
-  ACTIVE_SECRET_GRANT_LOOKUP_PREDICATE,
-  ACTIVE_SSH_GRANT_LOOKUP_PREDICATE,
-} from "./authorization-grants.js";
 import {
   publicRequestState,
   projectRequesterStatus,
@@ -62,7 +64,6 @@ import {
 } from "./pending-payload.js";
 import {
   applicationBoundSshAuthorizationSession,
-  describeAuthorizedSshSign,
   describeSshSign,
   parseSshSignRequest,
   sshAuthorizationProofMaterial,
@@ -77,8 +78,6 @@ import type { RequesterIdentity } from "./requester-auth.js";
 import type {
   RateWindow,
   RequestCreationReservation,
-  SecretAuthorizationGrantRow,
-  SshAuthorizationGrantRow,
   ValidatedClientObservation,
 } from "./approval-types.js";
 import {
@@ -98,8 +97,6 @@ const CATALOG_RATE_MAX = 30;
 const CATALOG_RATE_MAX_ENTRIES = 2_048;
 
 export interface ApprovalRequestAdmissionCallbacks {
-  assertRememberedSecretReadRate(requesterDeviceId: string, grantId: string): void;
-  assertRememberedSshSignRate(requesterDeviceId: string, grantId: string): void;
   assertStorageGrowthAllowed(): void;
   audit(event: string, requestId?: string, actorId?: string): void;
   releaseRequestCreationRate(reservation: RequestCreationReservation): void;
@@ -110,7 +107,7 @@ export interface ApprovalRequestAdmissionCallbacks {
   ): RequestCreationReservation | undefined;
 }
 
-/** Authenticated request admission, idempotent creation, and grant lookup. */
+/** Authenticated request admission and idempotent creation. */
 export class ApprovalRequestAdmission {
   private readonly catalogWindows = new Map<string, RateWindow>();
 
@@ -213,7 +210,7 @@ export class ApprovalRequestAdmission {
     path: string,
   ): Promise<Response> {
     const signedBody = await readJsonObject<
-      (CredentialUseCreateRequest | SecretReadCreateRequest | ItemMutationRequest | SshSignCreateRequest | SystemAuthCheckCreateRequest) &
+      (CredentialUseCreateRequest | SecretReadCreateRequest | ItemMutationRequest | SshSignCreateRequest | SystemAuthCheckCreateRequest | SystemAuthCreateRequest) &
         { beholder_authorization?: BeholderAuthorizationRequest }
     >(request);
     let rateReservation: RequestCreationReservation | undefined;
@@ -235,10 +232,17 @@ export class ApprovalRequestAdmission {
         this.callbacks.audit("locked_request_rejected", undefined, requester.deviceId);
         throw new GatewayHttpError("gateway_locked", 423);
       }
-      // A diagnostic must always receive its own human decision. Validate the
-      // original signed body before removing any optional authority envelope.
+      // System auth and diagnostics must always receive their own interactive
+      // human decision. Validate the original signed body before removing any
+      // optional authority envelope.
       if (signedBody.action === "system.auth.check") {
         return await this.createSystemCheck(
+          signedBody, requester, runtime.lock_generation,
+          await verifiedClientObservation(signedBody.client, request, requester),
+        );
+      }
+      if (signedBody.action === "system.auth") {
+        return await this.createSystemAuth(
           signedBody, requester, runtime.lock_generation,
           await verifiedClientObservation(signedBody.client, request, requester),
         );
@@ -353,27 +357,9 @@ export class ApprovalRequestAdmission {
       }
       const releaseApproval = this.callbacks.reserveNewApproval(requester.deviceId, false);
       try {
-        const grant = !beholder.required && authorizationScope
-          ? this.activeSecretAuthorization(
-              requester.deviceId,
-              authorizationScope,
-              itemId,
-              fieldId,
-              expectedVersion,
-            )
-          : undefined;
-        if (grant) {
-          this.callbacks.assertRememberedSecretReadRate(requester.deviceId, grant.id);
-        }
-        const metadata = grant
-          ? {
-              field_label: grant.field_label,
-              field_type: grant.field_type,
-              item_title: grant.item_title,
-              version: grant.item_version,
-            }
-          : this.executor.cachedSecretMetadata(itemId, fieldId, expectedVersion) ??
-            (await this.executor.executeSecretMetadata(itemId, fieldId));
+        const metadata =
+          this.executor.cachedSecretMetadata(itemId, fieldId, expectedVersion) ??
+          (await this.executor.executeSecretMetadata(itemId, fieldId));
         if (metadata.version !== expectedVersion) {
           throw new GatewayHttpError("item_stale", 409);
         }
@@ -381,13 +367,11 @@ export class ApprovalRequestAdmission {
         const expiresAt = now + APPROVAL_TTL_MS;
         const requestId = crypto.randomUUID();
         let modelAuthorized = beholder.accepted !== undefined;
-        let initialStatus = modelAuthorized || grant ? "approved" : "pending";
+        let initialStatus = modelAuthorized ? "approved" : "pending";
         let authorizedUntil = initialStatus === "approved" ? now + AUTHORIZATION_TTL_MS : null;
         let authorizationSource = modelAuthorized
           ? "beholder-authoritative"
-          : grant
-            ? "remembered-grant"
-            : "pending";
+          : "pending";
         const requestRecord = {
           action: "secret.read",
           authorization_source: authorizationSource,
@@ -416,7 +400,7 @@ export class ApprovalRequestAdmission {
           legacy_ssh_signed_consume: 0,
           requester_device_id: requester.deviceId,
           requester_name: requester.displayName,
-          secret_grant_id: modelAuthorized ? null : grant?.id ?? null,
+          secret_grant_id: null,
           ssh_agent_instance_public_key: null,
           ssh_grant_id: null,
           ssh_scope_id: null,
@@ -461,13 +445,9 @@ export class ApprovalRequestAdmission {
         }
         try {
           this.callbacks.audit(
-            modelAuthorized
-              ? "request_beholder_approved"
-              : grant
-                ? "request_auto_approved"
-                : "request_created",
+            modelAuthorized ? "request_beholder_approved" : "request_created",
             requestId,
-            modelAuthorized ? beholder.accepted!.evidenceId : grant?.id ?? requester.deviceId,
+            modelAuthorized ? beholder.accepted!.evidenceId : requester.deviceId,
           );
         } catch (error) {
           console.error(
@@ -617,6 +597,155 @@ export class ApprovalRequestAdmission {
     }
   }
 
+  private async createSystemAuth(
+    body: SystemAuthCreateRequest,
+    requester: RequesterIdentity,
+    lockGeneration: number,
+    context: ValidatedClientObservation,
+  ): Promise<Response> {
+    assertExactKeys(body, [
+      "action",
+      "client",
+      "expected_version",
+      "field_id",
+      "idempotency_key",
+      "item_id",
+      "target",
+    ]);
+    const itemId = safeIdentifier(body.item_id, "item_id");
+    const fieldId = safeIdentifier(body.field_id, "field_id");
+    const expectedVersion = safePositiveInteger(
+      body.expected_version,
+      "expected_version",
+    );
+    const idempotencyKey = safeIdentifier(body.idempotency_key, "idempotency_key");
+    const target = parseSystemAuthTarget(body.target);
+    const bodyHash = await canonicalJsonSha256Base64Url(body);
+    const deviceId = requester.deviceId;
+    const findExisting = () =>
+      this.first<{
+        authorization_source: string;
+        body_hash: string;
+        expires_at: number;
+        id: string;
+        status: string;
+      }>(
+        `SELECT id, body_hash, status, authorization_source, expires_at
+         FROM requests
+         WHERE requester_device_id = ? AND idempotency_key = ? LIMIT 1`,
+        deviceId,
+        idempotencyKey,
+      );
+    const existing = findExisting();
+    if (existing) {
+      if (existing.body_hash !== bodyHash) {
+        throw new GatewayHttpError("idempotency_conflict", 409);
+      }
+      return json({
+        authorization_source: existing.authorization_source,
+        expires_at: iso(existing.expires_at),
+        poll_token: await this.requester.requestPollingToken(existing.id, deviceId),
+        request_id: existing.id,
+        status: publicRequestState(existing.status),
+      });
+    }
+    const release = this.callbacks.reserveNewApproval(deviceId, false);
+    try {
+      const metadata =
+        this.executor.cachedSecretMetadata(itemId, fieldId, expectedVersion) ??
+        (await this.executor.executeSecretMetadata(itemId, fieldId));
+      if (metadata.version !== expectedVersion) {
+        throw new GatewayHttpError("item_stale", 409);
+      }
+      const requestId = crypto.randomUUID();
+      const row = this.ctx.storage.transactionSync(() => {
+        this.callbacks.assertStorageGrowthAllowed();
+        this.human.assertGatewayUnlocked();
+        if (this.human.gatewayRuntimeState().lock_generation !== lockGeneration) {
+          throw new GatewayHttpError("gateway_locked", 423);
+        }
+        this.requester.assertRequesterActive(deviceId);
+        const dup = findExisting();
+        if (dup) {
+          if (dup.body_hash !== bodyHash) {
+            throw new GatewayHttpError("idempotency_conflict", 409);
+          }
+          return dup;
+        }
+        const now = Date.now();
+        const record = {
+          action: "system.auth",
+          authorization_source: "pending",
+          application_scope_id: null,
+          authorized_until: null,
+          body_hash: bodyHash,
+          beholder_evidence_id: null,
+          beholder_key_id: null,
+          client_application: context.application,
+          client_source: context.source,
+          consumed_at: null,
+          created_at: now,
+          decided_at: null,
+          error_code: null,
+          execution_started_at: null,
+          expected_version: expectedVersion,
+          expires_at: now + APPROVAL_TTL_MS,
+          field_id: fieldId,
+          field_label: systemAuthFieldLabel(target, metadata.item_title),
+          field_type: metadata.field_type,
+          id: requestId,
+          idempotency_key: idempotencyKey,
+          item_id: itemId,
+          item_title: systemAuthTitle(target),
+          legacy_ssh_signed_consume: 0,
+          requester_device_id: deviceId,
+          requester_name: requester.displayName,
+          secret_grant_id: null,
+          ssh_agent_instance_public_key: null,
+          ssh_grant_id: null,
+          ssh_scope_id: null,
+          ssh_scope_kind: null,
+          status: "pending",
+          ...applicationIdentityColumns(context.identity),
+        };
+        insertRequest(this.sql, record);
+        this.sql.exec(
+          `INSERT INTO request_operations
+            (request_id, operation_summary, payload_aad, payload_ciphertext, payload_digest, payload_iv)
+           VALUES (?, ?, NULL, NULL, NULL, NULL)`,
+          requestId,
+          encodeSystemAuthOperationSummary(target, metadata.item_title),
+        );
+        this.callbacks.audit("request_created", requestId, deviceId);
+        return record;
+      });
+      const created = row.id === requestId;
+      if (created) {
+        this.notifications.broadcastHumanEvent("request.changed", requestId);
+        this.notifications.queueApprovalPush({
+          body: target.kind === "macos.sudo"
+            ? `${requester.displayName}: ${target.command.slice(0, 120)}`
+            : `${requester.displayName}: ${target.initiator} — ${target.reason.slice(0, 100)}`,
+          requestId,
+          tag: "request-" + requestId,
+          title: target.kind === "macos.sudo"
+            ? "sudo approval requested"
+            : "Mac system auth requested",
+          url: "/requests#request-" + requestId,
+        });
+      }
+      return json({
+        expires_at: iso(row.expires_at),
+        authorization_source: row.authorization_source,
+        poll_token: await this.requester.requestPollingToken(row.id, deviceId),
+        request_id: row.id,
+        status: publicRequestState(row.status),
+      }, created ? 201 : 200);
+    } finally {
+      release();
+    }
+  }
+
   private async createCredentialUseRequest(
     body: CredentialUseCreateRequest,
     requester: RequesterIdentity,
@@ -702,43 +831,11 @@ export class ApprovalRequestAdmission {
       false,
     );
     try {
-      const grants = fieldIds.map((fieldId) =>
-        !beholder.required && authorizationScope
-          ? this.activeSecretAuthorization(
-              requester.deviceId,
-              authorizationScope,
-              itemId,
-              fieldId,
-              expectedVersion,
-            )
-          : undefined
-      );
-      for (const grant of grants) {
-        if (grant) {
-          this.callbacks.assertRememberedSecretReadRate(
-            requester.deviceId,
-            grant.id,
-          );
-        }
-      }
-
       const metadataByField = new Map(
         trustedCatalogFields(this.sql, itemId, expectedVersion, fieldIds).map(
           (row) => [row.field_id, row] as const,
         ),
       );
-      for (const grant of grants) {
-        if (!grant || metadataByField.has(grant.field_id)) continue;
-        metadataByField.set(grant.field_id, {
-          field_id: grant.field_id,
-          field_label: grant.field_label,
-          field_type: grant.field_type,
-          item_id: grant.item_id,
-          item_title: grant.item_title,
-          item_version: grant.item_version,
-          observed_at: grant.created_at,
-        });
-      }
       if (metadataByField.size !== fieldIds.length) {
         const item = await this.executor.executeItemMetadata(itemId);
         storeTrustedCatalogItems(this.ctx.storage, [item]);
@@ -764,18 +861,14 @@ export class ApprovalRequestAdmission {
         throw new GatewayHttpError("executor_untrusted_response", 502);
       }
 
-      const allRemembered = !beholder.required && Boolean(authorizationScope) &&
-        grants.every((grant) => grant !== undefined);
       const now = Date.now();
       const expiresAt = now + APPROVAL_TTL_MS;
       const requestId = crypto.randomUUID();
       let modelAuthorized = beholder.accepted !== undefined;
-      let initialStatus = modelAuthorized || allRemembered ? "approved" : "pending";
+      let initialStatus = modelAuthorized ? "approved" : "pending";
       let authorizationSource = modelAuthorized
         ? "beholder-authoritative"
-        : allRemembered
-          ? "remembered-grant"
-          : "pending";
+        : "pending";
       const requestRecord = {
         action: "credential.use",
         authorization_source: authorizationSource,
@@ -838,27 +931,18 @@ export class ApprovalRequestAdmission {
             `INSERT INTO request_secret_fields
               (request_id, ordinal, field_id, field_label, field_type,
                secret_grant_id)
-             VALUES (?, ?, ?, ?, ?, ?)`,
+             VALUES (?, ?, ?, ?, ?, NULL)`,
             requestId,
             ordinal,
             field.field_id,
             field.field_label,
             field.field_type,
-            grants[ordinal]?.id ?? null,
           );
         });
         this.callbacks.audit(
-          modelAuthorized
-            ? "request_beholder_approved"
-            : allRemembered
-              ? "request_auto_approved"
-              : "request_created",
+          modelAuthorized ? "request_beholder_approved" : "request_created",
           requestId,
-          modelAuthorized
-            ? beholder.accepted!.evidenceId
-            : allRemembered
-              ? grants[0]!.id
-              : requester.deviceId,
+          modelAuthorized ? beholder.accepted!.evidenceId : requester.deviceId,
         );
       });
       this.notifications.broadcastHumanEvent("request.changed", requestId);
@@ -1133,21 +1217,7 @@ export class ApprovalRequestAdmission {
     }
     const releaseApproval = this.callbacks.reserveNewApproval(requester.deviceId, false);
     try {
-      const grant = !beholder.required && authorizationSession
-        ? this.activeSshAuthorization(
-            requester.deviceId,
-            authorizationSession,
-            body.item_id,
-            body.expected_version,
-            body.expected_fingerprint,
-          )
-        : undefined;
-      if (grant) {
-        this.callbacks.assertRememberedSshSignRate(requester.deviceId, grant.id);
-      }
-      const metadata = grant
-        ? undefined
-        : await this.executor.executeItemMetadata(body.item_id);
+      const metadata = await this.executor.executeItemMetadata(body.item_id);
       if (!this.env.GATEWAY_MASTER_KEY) {
         throw new GatewayHttpError("gateway_master_key_not_configured", 503);
       }
@@ -1172,18 +1242,7 @@ export class ApprovalRequestAdmission {
       }
       let description;
       try {
-        description = grant
-          ? describeAuthorizedSshSign(
-              body,
-              {
-                fingerprint: grant.fingerprint,
-                itemId: grant.item_id,
-                itemTitle: grant.item_title,
-                itemVersion: grant.item_version,
-              },
-              encrypted.digest,
-            )
-          : describeSshSign(body, metadata!, encrypted.digest);
+        description = describeSshSign(body, metadata, encrypted.digest);
       } catch (error) {
         if (error instanceof Error && error.message === "item_stale") {
           throw new GatewayHttpError("item_stale", 409);
@@ -1197,13 +1256,11 @@ export class ApprovalRequestAdmission {
         throw new GatewayHttpError("ssh_sign_request_invalid", 400);
       }
       let modelAuthorized = beholder.accepted !== undefined;
-      let initialStatus = modelAuthorized || grant ? "approved" : "pending";
+      let initialStatus = modelAuthorized ? "approved" : "pending";
       let authorizedUntil = initialStatus === "approved" ? now + AUTHORIZATION_TTL_MS : null;
       let authorizationSource = modelAuthorized
         ? "beholder-authoritative"
-        : grant
-          ? "remembered-grant"
-          : "pending";
+        : "pending";
       const requestRecord = {
         action: "ssh.sign",
         authorization_source: authorizationSource,
@@ -1235,7 +1292,7 @@ export class ApprovalRequestAdmission {
         secret_grant_id: null,
         ssh_agent_instance_public_key:
           authorizationSession?.agent_instance_public_key ?? null,
-        ssh_grant_id: modelAuthorized ? null : grant?.id ?? null,
+        ssh_grant_id: null,
         ssh_scope_id: authorizationSession?.scope_id ?? null,
         ssh_scope_kind: authorizationSession?.scope_kind ?? null,
         status: initialStatus,
@@ -1277,13 +1334,9 @@ export class ApprovalRequestAdmission {
           encrypted.iv,
         );
         this.callbacks.audit(
-          modelAuthorized
-            ? "request_beholder_approved"
-            : grant
-              ? "request_auto_approved"
-              : "request_created",
+          modelAuthorized ? "request_beholder_approved" : "request_created",
           requestId,
-          modelAuthorized ? beholder.accepted!.evidenceId : grant?.id ?? requester.deviceId,
+          modelAuthorized ? beholder.accepted!.evidenceId : requester.deviceId,
         );
       });
       this.notifications.broadcastHumanEvent("request.changed", requestId);
@@ -1351,62 +1404,6 @@ export class ApprovalRequestAdmission {
       throw new GatewayHttpError("ssh_authorization_session_invalid", 401);
     }
     return session;
-  }
-
-  private activeSshAuthorization(
-    requesterDeviceId: string,
-    session: NonNullable<SshSignCreateRequest["authorization_session"]>,
-    itemId: string,
-    itemVersion: number,
-    fingerprint: string,
-  ): SshAuthorizationGrantRow | undefined {
-    const runtime = this.human.gatewayRuntimeState();
-    if (runtime.locked === 1) return undefined;
-    return this.first<SshAuthorizationGrantRow>(
-      `SELECT id, requester_device_id, agent_instance_public_key, scope_id,
-              scope_kind, item_id, item_title, item_version, fingerprint, duration,
-              lock_generation, created_at, expires_at, revoked_at,
-              authorized_by_credential_id
-       FROM ssh_authorization_grants
-       WHERE ${ACTIVE_SSH_GRANT_LOOKUP_PREDICATE}
-       ORDER BY created_at DESC LIMIT 1`,
-      requesterDeviceId,
-      session.agent_instance_public_key,
-      session.scope_id,
-      session.scope_kind,
-      itemId,
-      itemVersion,
-      fingerprint,
-      Date.now(),
-      runtime.lock_generation,
-    );
-  }
-
-  private activeSecretAuthorization(
-    requesterDeviceId: string,
-    scope: ApplicationAuthorizationScopeRequest,
-    itemId: string,
-    fieldId: string,
-    itemVersion: number,
-  ): SecretAuthorizationGrantRow | undefined {
-    const runtime = this.human.gatewayRuntimeState();
-    if (runtime.locked === 1) return undefined;
-    return this.first<SecretAuthorizationGrantRow>(
-      `SELECT id, requester_device_id, scope_id, client_application,
-              item_id, item_title, field_id, field_label, field_type,
-              item_version, duration, lock_generation, created_at, expires_at,
-              revoked_at, authorized_by_credential_id
-       FROM secret_authorization_grants
-       WHERE ${ACTIVE_SECRET_GRANT_LOOKUP_PREDICATE}
-       ORDER BY created_at DESC LIMIT 1`,
-      requesterDeviceId,
-      scope.scope_id,
-      itemId,
-      fieldId,
-      itemVersion,
-      Date.now(),
-      runtime.lock_generation,
-    );
   }
 
   async requesterRequestStatus(

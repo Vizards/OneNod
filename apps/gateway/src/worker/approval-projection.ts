@@ -1,14 +1,16 @@
 import { safeBeholderDiagnostic } from "./approval-http.js";
 import { projectStoredApplicationIdentity } from "./application-identity.js";
 import { projectApplicationRecognition } from "./approved-application-identities.js";
+import {
+  parseSystemAuthOperationSummary,
+  systemAuthMetadataFacts,
+} from "./system-auth.js";
 import type {
   EnrollmentRow,
   RequestActivityRow,
   RequestOperationRow,
   RequestRow,
   RequestState,
-  SecretAuthorizationGrantRow,
-  SshAuthorizationGrantRow,
 } from "./approval-types.js";
 
 export function projectEnrollment(row: EnrollmentRow) {
@@ -52,7 +54,7 @@ export function readOnlyRequestState(row: RequestRow, now: number): RequestRow {
   ) {
     return { ...row, status: "expired" };
   }
-  if (row.action === "system.auth.check" && row.status === "executing" &&
+  if ((row.action === "system.auth.check" || row.action === "system.auth") && row.status === "executing" &&
       (row.authorized_until ?? 0) <= now) {
     return { ...row, status: "error", error_code: "execution_outcome_unknown" };
   }
@@ -60,31 +62,14 @@ export function readOnlyRequestState(row: RequestRow, now: number): RequestRow {
 }
 
 export function projectHumanRequestSummary(row: RequestRow) {
+  const systemAuth = row.action === "system.auth"
+    ? parseSystemAuthOperationSummary(row.operation_summary)
+    : undefined;
   return {
     action: projectApprovalAction(row.action),
     authorization_source: row.authorization_source,
     application_recognition: projectApplicationRecognition(row),
-    ...(row.application_assurance === "verified-code-signature" &&
-    (row.action === "secret.read" || row.action === "credential.use") &&
-    row.application_scope_id === row.application_principal_id
-      ? {
-          authorization_scope: {
-            scope_kind: "application",
-            resource: "secret",
-          },
-        }
-      : row.application_assurance === "verified-code-signature" &&
-          row.action === "ssh.sign" &&
-          row.ssh_agent_instance_public_key &&
-          row.ssh_scope_id === row.application_principal_id &&
-          row.ssh_scope_kind === "application"
-        ? {
-            authorization_scope: {
-              scope_kind: "application",
-              resource: "ssh",
-            },
-          }
-        : {}),
+    ...(systemAuth ? { system_auth: systemAuth } : {}),
     client: {
       ...projectBeholderDiagnostic(row.beholder_diagnostic),
       application: row.client_application,
@@ -124,28 +109,10 @@ export function projectHumanActivitySummary(row: RequestActivityRow) {
     requester_name: row.requester_name,
     status: uiRequestState(row),
     target_label:
-      row.action === "secret.read" || row.action === "credential.use"
+      row.action === "secret.read" || row.action === "credential.use" || row.action === "system.auth"
         ? `${row.item_title} · ${row.field_label}`
         : row.item_title,
     verified_version: row.expected_version,
-  };
-}
-
-export function projectGrantApplicationIdentity(
-  grant: SecretAuthorizationGrantRow | SshAuthorizationGrantRow,
-) {
-  return {
-    assurance: "verified-code-signature" as const,
-    platform: "macos" as const,
-    principal_id: grant.scope_id,
-    principal_scheme: "macos-designated-requirement-v1" as const,
-    ...(grant.application_signer_name
-      ? { signer_name: grant.application_signer_name }
-      : {}),
-    signing_identifier: grant.application_signing_identifier,
-    ...(grant.application_team_identifier
-      ? { team_identifier: grant.application_team_identifier }
-      : {}),
   };
 }
 
@@ -162,7 +129,12 @@ export function projectHumanActivityDetail(row: RequestActivityRow) {
 }
 
 export function projectHumanRequestDetail(row: RequestRow) {
-  const mutationFacts = parseOperationSummary(row.operation_summary);
+  const systemAuth = row.action === "system.auth"
+    ? parseSystemAuthOperationSummary(row.operation_summary)
+    : undefined;
+  const mutationFacts = systemAuth
+    ? systemAuthMetadataFacts(systemAuth)
+    : parseOperationSummary(row.operation_summary);
   return {
     ...projectHumanRequestSummary(row),
     authorized_until: row.authorized_until
@@ -204,6 +176,7 @@ function projectApprovalAction(value: string) {
     value === "item.create" ||
     value === "item.patch" ||
     value === "item.archive" ||
+    value === "system.auth" ||
     value === "system.auth.check" ||
     value === "ssh.sign"
   ) {
@@ -276,12 +249,12 @@ export function publicRequestState(value: string): RequestState {
 }
 
 function uiRequestState(row: RequestRow | RequestActivityRow) {
-  if (row.action === "system.auth.check") {
+  if (row.action === "system.auth.check" || row.action === "system.auth") {
     if (row.status === "executing") return "checking";
     if (row.status === "consumed") return "verified";
     if (row.status === "error") {
-      if (row.error_code === "check_cancelled") return "cancelled";
-      if (row.error_code === "check_failed") return "failed";
+      if (row.error_code === "check_cancelled" || row.error_code === "system_auth_cancelled") return "cancelled";
+      if (row.error_code === "check_failed" || row.error_code === "system_auth_failed") return "failed";
       return "unknown";
     }
   }

@@ -34,8 +34,6 @@ declare const RECONCILIATION_RETRY_DELAY_MS: number;
 const MAX_AUTOMATIC_RECONCILIATION_ATTEMPTS = 3;
 const REQUEST_CREATE_RATE_WINDOW_MS = 60_000;
 const REQUEST_CREATE_RATE_MAX = 60;
-const REMEMBERED_SECRET_READ_RATE_MAX = 30;
-const REMEMBERED_SSH_SIGN_RATE_MAX = 30;
 const REQUESTER_ENROLLMENT_RATE_WINDOW_MS = 5 * 60_000;
 const REQUESTER_ENROLLMENT_RATE_MAX = 20;
 const GATEWAY_CRYPTO_STATE_PATH = "/internal/gateway/crypto-state";
@@ -55,8 +53,6 @@ export class ApprovalCoordinator extends DurableObject<Env> {
   private readonly approvalReservationsByRequester = new Map<string, number>();
   private mutationReservations = 0;
   private readonly requestCreationReservations = new Map<string, number>();
-  private readonly rememberedSecretCreationReservations = new Map<string, number>();
-  private readonly rememberedSshCreationReservations = new Map<string, number>();
   private storageWarningReported = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -126,10 +122,6 @@ export class ApprovalCoordinator extends DurableObject<Env> {
       this.requester,
       this.requestStore,
       {
-        assertRememberedSecretReadRate: (deviceId, grantId) =>
-          this.assertRememberedSecretReadRate(deviceId, grantId),
-        assertRememberedSshSignRate: (deviceId, grantId) =>
-          this.assertRememberedSshSignRate(deviceId, grantId),
         assertStorageGrowthAllowed: () => this.assertStorageGrowthAllowed(),
         audit: (event, requestId, actorId) =>
           this.audit(event, requestId, actorId),
@@ -359,30 +351,6 @@ export class ApprovalCoordinator extends DurableObject<Env> {
     if (request.method === "GET" && path === "/v1/human/management") {
       return this.humanManagement.humanManagement(request);
     }
-    if (
-      request.method === "GET" &&
-      path === "/v1/human/authorizations/summary"
-    ) {
-      return this.humanManagement.authorizationSummary(request);
-    }
-    const sshGrantRevoke = path.match(
-      /^\/v1\/human\/ssh-authorizations\/([^/]+)$/u,
-    );
-    if (request.method === "DELETE" && sshGrantRevoke) {
-      return this.humanManagement.revokeSshAuthorization(
-        request,
-        decodeURIComponent(sshGrantRevoke[1]!),
-      );
-    }
-    const secretGrantRevoke = path.match(
-      /^\/v1\/human\/secret-authorizations\/([^/]+)$/u,
-    );
-    if (request.method === "DELETE" && secretGrantRevoke) {
-      return this.humanManagement.revokeSecretAuthorization(
-        request,
-        decodeURIComponent(secretGrantRevoke[1]!),
-      );
-    }
     if (request.method === "GET" && path === "/v1/human/push/config") {
       return this.notifications.pushConfig(request);
     }
@@ -561,6 +529,10 @@ export class ApprovalCoordinator extends DurableObject<Env> {
     const checkResult = path.match(/^\/v1\/requests\/([^/]+)\/check-result$/u);
     if (request.method === "POST" && checkResult) {
       return this.execution.finishSystemCheck(request, path, decodeURIComponent(checkResult[1]!));
+    }
+    const systemAuthResult = path.match(/^\/v1\/requests\/([^/]+)\/system-auth-result$/u);
+    if (request.method === "POST" && systemAuthResult) {
+      return this.execution.finishSystemAuth(request, path, decodeURIComponent(systemAuthResult[1]!));
     }
     const requesterConsume = path.match(
       /^\/v1\/requests\/([^/]+)\/consume$/u,
@@ -744,118 +716,14 @@ export class ApprovalCoordinator extends DurableObject<Env> {
     if (recent + reserved >= REQUEST_CREATE_RATE_MAX) {
       throw new GatewayHttpError("request_rate_limited", 429);
     }
-    const rememberedSsh = Boolean(
-      input.action === "ssh.sign" &&
-      input.authorization_session &&
-      typeof input.authorization_session === "object"
-    );
-    const rememberedSecret = Boolean(
-      (input.action === "secret.read" || input.action === "credential.use") &&
-      input.authorization_scope &&
-      typeof input.authorization_scope === "object"
-    );
-    if (rememberedSecret) {
-      const remembered = this.first<{ count: number }>(
-        `SELECT COUNT(*) AS count FROM requests
-         WHERE requester_device_id = ? AND created_at >= ?
-           AND (
-             (action = 'secret.read' AND secret_grant_id IS NOT NULL) OR
-             (action = 'credential.use' AND EXISTS (
-               SELECT 1 FROM request_secret_fields requested
-               WHERE requested.request_id = requests.id
-                 AND requested.secret_grant_id IS NOT NULL
-             ))
-           )`,
-        requesterDeviceId,
-        Date.now() - REQUEST_CREATE_RATE_WINDOW_MS,
-      )?.count ?? 0;
-      const rememberedReserved =
-        this.rememberedSecretCreationReservations.get(requesterDeviceId) ?? 0;
-      if (remembered + rememberedReserved >= REMEMBERED_SECRET_READ_RATE_MAX) {
-        throw new GatewayHttpError("secret_read_rate_limited", 429);
-      }
-    }
-    if (rememberedSsh) {
-      const remembered = this.first<{ count: number }>(
-        `SELECT COUNT(*) AS count FROM requests
-         WHERE requester_device_id = ? AND action = 'ssh.sign'
-           AND ssh_grant_id IS NOT NULL AND created_at >= ?`,
-        requesterDeviceId,
-        Date.now() - REQUEST_CREATE_RATE_WINDOW_MS,
-      )?.count ?? 0;
-      const rememberedReserved =
-        this.rememberedSshCreationReservations.get(requesterDeviceId) ?? 0;
-      if (remembered + rememberedReserved >= REMEMBERED_SSH_SIGN_RATE_MAX) {
-        throw new GatewayHttpError("ssh_sign_rate_limited", 429);
-      }
-    }
     incrementCount(this.requestCreationReservations, requesterDeviceId);
-    if (rememberedSecret) {
-      incrementCount(this.rememberedSecretCreationReservations, requesterDeviceId);
-    }
-    if (rememberedSsh) {
-      incrementCount(this.rememberedSshCreationReservations, requesterDeviceId);
-    }
-    return { rememberedSecret, rememberedSsh, requesterDeviceId };
+    return { requesterDeviceId };
   }
 
   private releaseRequestCreationRate(
     reservation: RequestCreationReservation,
   ): void {
     decrementCount(this.requestCreationReservations, reservation.requesterDeviceId);
-    if (reservation.rememberedSecret) {
-      decrementCount(
-        this.rememberedSecretCreationReservations,
-        reservation.requesterDeviceId,
-      );
-    }
-    if (reservation.rememberedSsh) {
-      decrementCount(
-        this.rememberedSshCreationReservations,
-        reservation.requesterDeviceId,
-      );
-    }
-  }
-
-  private assertRememberedSecretReadRate(
-    requesterDeviceId: string,
-    grantId: string,
-  ): void {
-    const recent = this.first<{ count: number }>(
-      `SELECT COUNT(*) AS count FROM requests
-       WHERE requester_device_id = ?
-         AND (
-           secret_grant_id = ? OR id IN (
-             SELECT request_id FROM request_secret_fields
-             WHERE secret_grant_id = ?
-           )
-         )
-         AND created_at >= ?`,
-      requesterDeviceId,
-      grantId,
-      grantId,
-      Date.now() - REQUEST_CREATE_RATE_WINDOW_MS,
-    )?.count ?? 0;
-    if (recent >= REMEMBERED_SECRET_READ_RATE_MAX) {
-      throw new GatewayHttpError("secret_read_rate_limited", 429);
-    }
-  }
-
-  private assertRememberedSshSignRate(
-    requesterDeviceId: string,
-    grantId: string,
-  ): void {
-    const recent = this.first<{ count: number }>(
-      `SELECT COUNT(*) AS count FROM requests
-       WHERE requester_device_id = ? AND ssh_grant_id = ?
-         AND created_at >= ?`,
-      requesterDeviceId,
-      grantId,
-      Date.now() - REQUEST_CREATE_RATE_WINDOW_MS,
-    )?.count ?? 0;
-    if (recent >= REMEMBERED_SSH_SIGN_RATE_MAX) {
-      throw new GatewayHttpError("ssh_sign_rate_limited", 429);
-    }
   }
 
   private reserveNewApproval(

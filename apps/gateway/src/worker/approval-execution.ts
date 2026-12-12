@@ -1,4 +1,8 @@
-import { sha256Base64Url, type SystemAuthCheckResult } from "@onenod/protocol";
+import {
+  sha256Base64Url,
+  type SystemAuthCheckResult,
+  type SystemAuthResultRequest,
+} from "@onenod/protocol";
 import type {
   CredentialUseExecutorResult,
   ItemMutationExecutorResult,
@@ -7,16 +11,11 @@ import type {
   SshSignExecutorResult,
 } from "./gateway-envelope.js";
 import {
-  ACTIVE_CREDENTIAL_GRANTS_CONSUME_PREDICATE,
-  ACTIVE_SECRET_GRANT_CONSUME_PREDICATE,
-  ACTIVE_SSH_GRANT_CONSUME_PREDICATE,
-  incrementRememberedGrantUse,
-} from "./authorization-grants.js";
-import {
   GatewayHttpError,
   assertExactKeys,
   constantTimeStringEquals,
   safeBase64Url,
+  safeText,
   isUncertainWriteFailure,
   json,
   readJsonObject,
@@ -118,6 +117,9 @@ export class ApprovalExecution {
     if (row.action === "system.auth.check") {
       return this.claimSystemCheck(row);
     }
+    if (row.action === "system.auth") {
+      return this.claimSystemAuth(row, requester);
+    }
     if (row.action === "ssh.sign") {
       return this.consumeSshSign(row, requester);
     }
@@ -132,12 +134,10 @@ export class ApprovalExecution {
       `UPDATE requests SET status = 'executing', execution_started_at = ?
        WHERE id = ? AND requester_device_id = ? AND status = 'approved'
          AND authorized_until > ?
-         AND ${ACTIVE_SECRET_GRANT_CONSUME_PREDICATE}
        RETURNING id`,
       now,
       requestId,
       requester.deviceId,
-      now,
       now,
     );
     if (updated.length !== 1) {
@@ -176,11 +176,6 @@ export class ApprovalExecution {
       );
       if (consumed.length !== 1) {
         throw new GatewayHttpError("execution_state_conflict", 409);
-      }
-      if (row.secret_grant_id) {
-        if (!incrementRememberedGrantUse(this.sql, "secret", row.secret_grant_id)) {
-          throw new GatewayHttpError("execution_state_conflict", 409);
-        }
       }
       this.callbacks.audit("request_consumed", requestId, requester.deviceId);
     });
@@ -226,6 +221,120 @@ export class ApprovalExecution {
     });
     this.callbacks.broadcastHumanEvent("request.changed", row.id);
     return json(challenge);
+  }
+
+  private async claimSystemAuth(
+    row: RequestRow,
+    requester: RequesterIdentity,
+  ): Promise<Response> {
+    const now = Date.now();
+    const updated = this.rows<{ id: string }>(
+      `UPDATE requests SET status = 'executing', execution_started_at = ?
+       WHERE id = ? AND requester_device_id = ? AND action = 'system.auth'
+         AND status = 'approved' AND authorization_source = 'pwa-interactive'
+         AND authorized_until > ?
+       RETURNING id`,
+      now,
+      row.id,
+      requester.deviceId,
+      now,
+    );
+    if (updated.length !== 1) {
+      throw new GatewayHttpError("authorization_not_consumable", 409);
+    }
+    this.callbacks.audit("system_auth_claimed", row.id, requester.deviceId);
+    this.callbacks.broadcastHumanEvent("request.changed", row.id);
+
+    let result: SecretReadExecutorResult;
+    try {
+      result = await this.executor.executeSecretRead(row);
+    } catch (error) {
+      const code =
+        error instanceof GatewayHttpError ? error.code : "executor_unavailable";
+      this.sql.exec(
+        `UPDATE requests SET status = 'error', error_code = ?, authorized_until = NULL
+         WHERE id = ? AND status = 'executing'`,
+        code,
+        row.id,
+      );
+      this.requestStore.recordTerminalActivity(row.id);
+      this.callbacks.audit("request_execution_failed", row.id, code);
+      this.callbacks.broadcastHumanEvent("request.changed", row.id);
+      throw error;
+    }
+
+    return json({
+      ok: true,
+      request_id: row.id,
+      status: "executing",
+      value: result.value,
+    });
+  }
+
+  async finishSystemAuth(
+    request: Request,
+    path: string,
+    requestId: string,
+  ): Promise<Response> {
+    const body = await readJsonObject<SystemAuthResultRequest>(request);
+    const { row, requester } = await this.authorizedRequest(request, path, requestId, body);
+    if (row.action !== "system.auth") {
+      throw new GatewayHttpError("request_not_found", 404);
+    }
+    const { outcome } = body;
+    if (outcome !== "completed" && outcome !== "failed" && outcome !== "cancelled") {
+      throw new GatewayHttpError("request_schema_invalid", 400);
+    }
+    assertExactKeys(body, [
+      ...(body.detail === undefined ? [] : ["detail"]),
+      "outcome",
+    ]);
+    if (body.detail !== undefined) {
+      safeText(body.detail, 240);
+    }
+    const status = this.ctx.storage.transactionSync(() => {
+      this.human.assertGatewayUnlocked();
+      const now = Date.now();
+      const cancelled = outcome === "cancelled";
+      const completed = outcome === "completed";
+      const result = completed ? "consumed" : "error";
+      const code = completed
+        ? null
+        : cancelled
+          ? "system_auth_cancelled"
+          : "system_auth_failed";
+      const updated = this.rows<{ id: string }>(
+        `UPDATE requests SET status = ?, error_code = ?, consumed_at = ?, authorized_until = NULL
+         WHERE id = ? AND requester_device_id = ? AND action = 'system.auth'
+           AND ${cancelled
+             ? "((status = 'pending' AND expires_at > ?) OR (status = 'approved' AND authorized_until > ?))"
+             : "(status = 'executing' AND authorization_source = 'pwa-interactive' AND authorized_until > ?)"}
+         RETURNING id`,
+        result,
+        code,
+        completed ? now : null,
+        requestId,
+        requester.deviceId,
+        now,
+        ...(cancelled ? [now] : []),
+      );
+      if (updated.length !== 1) {
+        throw new GatewayHttpError("authorization_not_consumable", 409);
+      }
+      this.callbacks.audit(
+        completed
+          ? "system_auth_completed"
+          : cancelled
+            ? "system_auth_cancelled"
+            : "system_auth_failed",
+        requestId,
+        requester.deviceId,
+      );
+      return result;
+    });
+    this.requestStore.recordTerminalActivity(requestId);
+    this.callbacks.broadcastHumanEvent("request.changed", requestId);
+    return json({ ok: true, request_id: requestId, status });
   }
 
   async finishSystemCheck(request: Request, path: string, requestId: string): Promise<Response> {
@@ -284,12 +393,10 @@ export class ApprovalExecution {
       `UPDATE requests SET status = 'executing', execution_started_at = ?
        WHERE id = ? AND requester_device_id = ? AND action = 'credential.use'
          AND status = 'approved' AND authorized_until > ?
-         AND ${ACTIVE_CREDENTIAL_GRANTS_CONSUME_PREDICATE}
        RETURNING id`,
       now,
       row.id,
       requester.deviceId,
-      now,
       now,
     );
     if (updated.length !== 1) {
@@ -327,16 +434,6 @@ export class ApprovalExecution {
       );
       if (consumed.length !== 1) {
         throw new GatewayHttpError("execution_state_conflict", 409);
-      }
-      const grantIds = new Set(
-        fields.flatMap((field) =>
-          field.secret_grant_id ? [field.secret_grant_id] : []
-        ),
-      );
-      for (const grantId of grantIds) {
-        if (!incrementRememberedGrantUse(this.sql, "secret", grantId)) {
-          throw new GatewayHttpError("execution_state_conflict", 409);
-        }
       }
       this.callbacks.audit("request_consumed", row.id, requester.deviceId);
     });
@@ -486,12 +583,10 @@ export class ApprovalExecution {
       `UPDATE requests SET status = 'executing', execution_started_at = ?
        WHERE id = ? AND requester_device_id = ? AND status = 'approved'
          AND authorized_until > ? AND action = 'ssh.sign'
-         AND ${ACTIVE_SSH_GRANT_CONSUME_PREDICATE}
        RETURNING id`,
       now,
       row.id,
       requester.deviceId,
-      now,
       now,
     );
     if (updated.length !== 1) {
@@ -531,11 +626,6 @@ export class ApprovalExecution {
       );
       if (consumed.length !== 1) {
         throw new GatewayHttpError("execution_state_conflict", 409);
-      }
-      if (row.ssh_grant_id) {
-        if (!incrementRememberedGrantUse(this.sql, "ssh", row.ssh_grant_id)) {
-          throw new GatewayHttpError("execution_state_conflict", 409);
-        }
       }
       this.requestStore.clearPendingPayload(row.id);
       this.callbacks.audit("request_consumed", row.id, requester.deviceId);

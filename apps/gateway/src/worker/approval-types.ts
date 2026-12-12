@@ -149,8 +149,6 @@ export interface RateWindow {
 }
 
 export interface RequestCreationReservation {
-  rememberedSecret: boolean;
-  rememberedSsh: boolean;
   requesterDeviceId: string;
 }
 
@@ -251,54 +249,6 @@ export interface RequestRow {
   ssh_scope_id: string | null;
   ssh_scope_kind: string | null;
   status: string;
-}
-
-export interface SecretAuthorizationGrantRow {
-  application_principal_scheme: string;
-  application_signer_name: string | null;
-  application_signing_identifier: string;
-  application_team_identifier: string | null;
-  authorized_by_credential_id: string;
-  client_application: string;
-  created_at: number;
-  duration: string;
-  expires_at: number | null;
-  field_id: string;
-  field_label: string;
-  field_type: string;
-  id: string;
-  item_id: string;
-  item_title: string;
-  item_version: number;
-  lock_generation: number;
-  requester_device_id: string;
-  revoked_at: number | null;
-  scope_id: string;
-  use_count: number;
-}
-
-export interface SshAuthorizationGrantRow {
-  agent_instance_public_key: string;
-  application_principal_scheme: string;
-  application_signer_name: string | null;
-  application_signing_identifier: string;
-  application_team_identifier: string | null;
-  authorized_by_credential_id: string;
-  client_application: string;
-  created_at: number;
-  duration: string;
-  expires_at: number | null;
-  fingerprint: string;
-  id: string;
-  item_id: string;
-  item_title: string;
-  item_version: number;
-  lock_generation: number;
-  requester_device_id: string;
-  revoked_at: number | null;
-  scope_id: string;
-  scope_kind: string;
-  use_count: number;
 }
 
 export interface GatewayRuntimeStateRow {

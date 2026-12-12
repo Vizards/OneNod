@@ -495,10 +495,17 @@ class ApprovalSchema {
       "use_count",
       "INTEGER NOT NULL DEFAULT 0 CHECK (use_count >= 0)",
     );
+    // Remembered approval grants are retired: revoke any legacy active rows on startup.
+    const retiredAt = Date.now();
     this.sql.exec(
       `UPDATE ssh_authorization_grants SET revoked_at = ?
-       WHERE scope_kind != 'application' AND revoked_at IS NULL`,
-      Date.now(),
+       WHERE revoked_at IS NULL`,
+      retiredAt,
+    );
+    this.sql.exec(
+      `UPDATE secret_authorization_grants SET revoked_at = ?
+       WHERE revoked_at IS NULL`,
+      retiredAt,
     );
     this.migrateRequestClientObservation();
     this.ensureColumn("requester_enrollments", "terminal_at", "INTEGER");

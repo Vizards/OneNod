@@ -1,9 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
-import { useEffect } from "react";
 import { Link, Outlet } from "@tanstack/react-router";
 
 import {
-  getAuthorizationSummary,
   getHumanState,
   getSystemHealth,
 } from "../api";
@@ -29,30 +27,8 @@ export function RootLayout() {
   const trusted = Boolean(
     humanState.data?.authenticated && humanState.data.deviceTrusted,
   );
-  const authorizationSummary = useQuery({
-    enabled: trusted,
-    queryFn: getAuthorizationSummary,
-    queryKey: ["authorization-summary"],
-    refetchOnWindowFocus: "always",
-  });
   useHumanRealtime(trusted);
   const pendingApprovalCount = useApprovalAppBadge(trusted);
-
-  useEffect(() => {
-    const nextExpiry = authorizationSummary.data?.nextExpiryAt;
-    const serverTime = authorizationSummary.data?.serverTime;
-    if (!nextExpiry || !serverTime) return;
-    const delay = Math.max(0, Date.parse(nextExpiry) - Date.parse(serverTime) + 250);
-    const timer = window.setTimeout(
-      () => void authorizationSummary.refetch(),
-      Math.min(delay, 2_147_000_000),
-    );
-    return () => window.clearTimeout(timer);
-  }, [
-    authorizationSummary.data?.nextExpiryAt,
-    authorizationSummary.data?.serverTime,
-    authorizationSummary.refetch,
-  ]);
 
   const releaseMismatch = Boolean(
     health.data &&
@@ -115,10 +91,7 @@ export function RootLayout() {
       </main>
 
       {trusted ? (
-        <BottomNavigation
-          approvalCount={pendingApprovalCount}
-          authorizationCount={authorizationSummary.data?.activeCount ?? 0}
-        />
+        <BottomNavigation approvalCount={pendingApprovalCount} />
       ) : null}
     </div>
   );
@@ -126,23 +99,16 @@ export function RootLayout() {
 
 function BottomNavigation({
   approvalCount,
-  authorizationCount,
 }: {
   approvalCount: number;
-  authorizationCount: number;
 }) {
   return (
     <nav
       aria-label="Primary navigation"
-      className="fixed bottom-[calc(0.75rem+env(safe-area-inset-bottom))] left-1/2 z-40 grid w-[min(calc(100%_-_1.5rem),34rem)] -translate-x-1/2 grid-cols-4 gap-1 rounded-[1.5rem] border border-white/10 bg-[#171717]/75 p-1.5 shadow-[0_18px_60px_rgba(0,0,0,0.55)] backdrop-blur-2xl"
+      className="fixed bottom-[calc(0.75rem+env(safe-area-inset-bottom))] left-1/2 z-40 grid w-[min(calc(100%_-_1.5rem),28rem)] -translate-x-1/2 grid-cols-3 gap-1 rounded-[1.5rem] border border-white/10 bg-[#171717]/75 p-1.5 shadow-[0_18px_60px_rgba(0,0,0,0.55)] backdrop-blur-2xl"
     >
       <BottomNavigationLink to="/requests" label="Approvals" count={approvalCount} />
       <BottomNavigationLink to="/activity" label="Activity" />
-      <BottomNavigationLink
-        to="/authorizations"
-        label="Access"
-        count={authorizationCount}
-      />
       <Link
         to="/management"
         search={{ section: "approvers" }}
@@ -163,7 +129,7 @@ function BottomNavigationLink({
 }: {
   count?: number;
   label: string;
-  to: "/activity" | "/authorizations" | "/requests";
+  to: "/activity" | "/requests";
 }) {
   return (
     <Link

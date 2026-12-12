@@ -26,7 +26,7 @@ export function ActivityPage() {
     getNextPageParam: (page) => page.nextCursor,
     // The receipt can arrive after the phone loses its event stream.
     refetchInterval: (query) => query.state.data?.pages[0]?.requests.some(
-      (request) => request.action === "system.auth.check" &&
+      (request) => (request.action === "system.auth.check" || request.action === "system.auth") &&
         (request.status === "pending" || request.status === "approved" || request.status === "checking"),
     ) ? 5_000 : false,
   });
@@ -109,11 +109,17 @@ function ActivityCard({ request }: { request: RequestSummary }) {
           {formatDateTime(request.createdAt)}
         </time>
       </div>
-      {request.action === "system.auth.check" ? (
+      {request.action === "system.auth.check" || request.action === "system.auth" ? (
         status === "unknown" ? (
           <p className="border-t border-subtle px-5 py-3 text-sm text-secondary">
             No confirmed result from this Mac. This request will not run again.
           </p>
+        ) : request.action === "system.auth" && request.systemAuth ? (
+          <div className="border-t border-subtle px-5 py-3 text-xs text-secondary [overflow-wrap:anywhere]">
+            {request.systemAuth.kind === "macos.sudo"
+              ? `sudo${request.systemAuth.targetUser ? ` (${request.systemAuth.targetUser})` : ""}: ${request.systemAuth.command ?? ""}`
+              : `${request.systemAuth.initiator ?? "macOS dialog"}: ${request.systemAuth.reason ?? ""}`}
+          </div>
         ) : null
       ) : (
         <div className="border-t border-subtle px-5 pb-2">

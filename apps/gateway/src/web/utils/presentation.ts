@@ -3,8 +3,6 @@ import type {
   ApprovalAction,
   ApprovalStatus,
   RequestSummary,
-  SecretAuthorizationDuration,
-  SshAuthorizationDuration,
 } from "@onenod/protocol";
 
 import { ApiError } from "../api";
@@ -15,9 +13,9 @@ export const statusCopy: Record<ApprovalStatus, string> = {
   approved: "Approved",
   consumed: "Released",
   checking: "Waiting for Mac",
-  verified: "Challenge verified",
+  verified: "Verified",
   cancelled: "Cancelled",
-  failed: "Check failed",
+  failed: "Failed",
   unknown: "Result unknown",
   authenticating: "Authenticating",
   denied: "Denied",
@@ -43,27 +41,10 @@ export const statusClass: Record<ApprovalStatus, string> = {
   submitting: "border-focus/40 bg-focus/10 text-focus",
 };
 
-export const sshAuthorizationDurationCopy: Record<SshAuthorizationDuration, string> = {
-  "until-lock": "Until Lock mode",
-  "until-agent-quits": "Until SSH Agent quits",
-  "4-hours": "For 4 hours",
-  "12-hours": "For 12 hours",
-  "24-hours": "For 24 hours",
-};
-
-export const sshAuthorizationDurations = Object.keys(
-  sshAuthorizationDurationCopy,
-) as SshAuthorizationDuration[];
-
-export const secretAuthorizationDurations: SecretAuthorizationDuration[] = [
-  "until-lock",
-  "4-hours",
-  "12-hours",
-  "24-hours",
-];
-
 export function approvalActionCopy(action: ApprovalAction): string {
   switch (action) {
+    case "system.auth":
+      return "Mac system auth";
     case "system.auth.check":
       return "One-time device check";
     case "credential.use":
@@ -98,6 +79,11 @@ export function applicationSignerCopy(
 export function approvalQuestion(request: RequestSummary): string {
   const application = request.client.application;
   switch (request.action) {
+    case "system.auth":
+      if (request.systemAuth?.kind === "macos.sudo") {
+        return `Allow sudo on ${request.requesterName}?`;
+      }
+      return `Allow ${request.systemAuth?.initiator ?? application} system auth on ${request.requesterName}?`;
     case "system.auth.check":
       return `Run a Mac check for ${application}?`;
     case "credential.use":

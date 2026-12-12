@@ -26,6 +26,7 @@ export type ApprovalAction =
   | "catalog.search"
   | "credential.use"
   | "secret.read"
+  | "system.auth"
   | "system.auth.check"
   | "process.run"
   | "item.create"
@@ -60,6 +61,20 @@ export type ApplicationRecognition =
   | "first-approval"
   | "unverified";
 
+export interface SystemAuthSummary {
+  command?: string;
+  cwd?: string;
+  initiator?: string;
+  initiatorSigningId?: string;
+  initiatorTeamId?: string;
+  initiatorVerified?: boolean;
+  kind: import("./v1.js").SystemAuthKind;
+  reason?: string;
+  scopeSummary?: string;
+  targetUser?: string;
+  vaultItemTitle?: string;
+}
+
 export interface RequestSummary {
   action: ApprovalAction;
   authorizationSource?:
@@ -69,16 +84,13 @@ export interface RequestSummary {
     | "pending"
     | "unknown";
   applicationRecognition: ApplicationRecognition;
-  authorizationScope?: {
-    kind: "application";
-    resource: "secret" | "ssh";
-  };
   client: ClientObservation;
   createdAt: string;
   expiresAt: string;
   requestId: string;
   requesterName: string;
   status: ApprovalStatus;
+  systemAuth?: SystemAuthSummary;
   targetLabel: string;
   verifiedVersion: number;
 }

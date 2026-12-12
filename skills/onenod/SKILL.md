@@ -23,7 +23,7 @@ Load the applicable reference, then only the leaves it selects:
 | First Gateway, Mac installation/enrollment, PWA, optional integrations | [Setup](references/setup.md) |
 | Update CLI, helper, Skill, Gateway, Executor, or PWA | [Update](references/update.md) |
 | Human-selected credential copy and consumer cutover | [Migration](references/migration.md) |
-| Trust boundaries, remembered application approval, Passkeys, Lock mode | [Common](references/common.md) |
+| Trust boundaries, application identity, Passkeys, Lock mode | [Common](references/common.md) |
 
 ## Authority boundaries
 

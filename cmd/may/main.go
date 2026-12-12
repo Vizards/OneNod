@@ -201,7 +201,7 @@ func runCLI(args []string, deps dependencies) error {
 	case "read":
 		return runRead(remaining[1:], config, deps)
 	case "system-auth":
-		return runSystemCheck(remaining[1:], config, deps)
+		return runSystemAuth(remaining[1:], config, deps)
 	case "secret":
 		return runSecret(remaining[1:], config, deps)
 	case "item":
@@ -300,7 +300,7 @@ Usage:
   may [--origin URL] preflight
   may [--origin URL] enroll [--name "MacBook"] [--new-identity]
   may [--origin URL] catalog search <query>
-  may [--origin URL] system-auth check
+  may [--origin URL] system-auth <check|status|seal|dialog|sudo|sudo-askpass> ...
   may [--origin URL] read [--no-newline] op://Agent/<item>/<field>
   may [--origin URL] secret read --item <id> --field <id> [--expected-version n] [--raw]
   may [--origin URL] item create --spec <file|->
@@ -426,7 +426,7 @@ var commandHelp = map[string]string{
 	"read":                             "usage: may [global flags] read [--no-newline] op://Agent/<item>/<field>",
 	"secret":                           secretReadUsage,
 	"secret read":                      secretReadUsage,
-	"system-auth":                      systemCheckUsage,
+	"system-auth":                      systemAuthUsage,
 	"system-auth check":                systemCheckUsage,
 	"ssh":                              sshPublicKeyExportUsage,
 	"ssh public-key":                   sshPublicKeyExportUsage,
