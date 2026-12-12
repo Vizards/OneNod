@@ -118,7 +118,9 @@ function ActivityCard({ request }: { request: RequestSummary }) {
           <div className="border-t border-subtle px-5 py-3 text-xs text-secondary [overflow-wrap:anywhere]">
             {request.systemAuth.kind === "macos.sudo"
               ? `sudo${request.systemAuth.targetUser ? ` (${request.systemAuth.targetUser})` : ""}: ${request.systemAuth.command ?? ""}`
-              : `${request.systemAuth.initiator ?? "macOS dialog"}: ${request.systemAuth.reason ?? ""}`}
+              : request.systemAuth.kind === "browser.action"
+                ? `${request.systemAuth.origin ?? ""}${request.systemAuth.path ?? ""} · ${request.systemAuth.actionLabel ?? ""}`
+                : `${request.systemAuth.initiator ?? "macOS dialog"}: ${request.systemAuth.reason ?? ""}`}
           </div>
         ) : null
       ) : (

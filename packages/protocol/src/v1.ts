@@ -261,7 +261,7 @@ export type SystemAuthCheckResult =
   | { outcome: "cancelled" | "failed" }
   | { outcome: "answered"; proof: string };
 
-export type SystemAuthKind = "macos.dialog" | "macos.sudo";
+export type SystemAuthKind = "macos.dialog" | "macos.sudo" | "browser.action";
 
 export interface SystemAuthDialogTarget {
   initiator: string;
@@ -280,16 +280,32 @@ export interface SystemAuthSudoTarget {
   target_user?: string;
 }
 
-export type SystemAuthTarget = SystemAuthDialogTarget | SystemAuthSudoTarget;
+export interface SystemAuthBrowserActionTarget {
+  action_label: string;
+  inputs_summary?: string;
+  kind: "browser.action";
+  oauth_client?: string;
+  oauth_redirect_host?: string;
+  oauth_scopes?: string;
+  origin: string;
+  page_summary?: string;
+  page_title: string;
+  path: string;
+}
 
-/** Interactive-only macOS system authentication or sudo request backed by a device-sealed Vault item. */
+export type SystemAuthTarget =
+  | SystemAuthDialogTarget
+  | SystemAuthSudoTarget
+  | SystemAuthBrowserActionTarget;
+
+/** Interactive-only macOS system auth (sealed Vault item) or browser action approval. */
 export interface SystemAuthCreateRequest {
   action: "system.auth";
   client: ClientObservationRequest;
-  expected_version: number;
-  field_id: string;
+  expected_version?: number;
+  field_id?: string;
   idempotency_key: string;
-  item_id: string;
+  item_id?: string;
   target: SystemAuthTarget;
 }
 

@@ -17,7 +17,7 @@ Load the applicable reference, then only the leaves it selects:
 
 | Task | Reference |
 | --- | --- |
-| Sign in to a website or fill a Chrome form with Agent vault fields on a Mac | [Chrome form filling](references/chrome-form-fill.md) |
+| Sign in to a website, fill a Chrome form, or approve an OAuth/confirmation click on a Mac | [Chrome form filling](references/chrome-form-fill.md) |
 | Credential reads, item changes, SSH/Git signing, normal request failures | [Daily use](references/daily-use.md) |
 | Enable or troubleshoot Shell Plugin command routing | [Shell plugins](references/shell-plugins.md) |
 | First Gateway, Mac installation/enrollment, PWA, optional integrations | [Setup](references/setup.md) |

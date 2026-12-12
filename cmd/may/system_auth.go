@@ -29,7 +29,8 @@ Subcommands:
   dialog [--item ID] [--reason-contains S] [--timeout 30s]
                                           Approve and complete an active macOS LocalAuthentication dialog via OneNod
   sudo [--item ID] -- <command...>        Run sudo -A with OneNod phone approval and Secure Enclave unsealing
-  sudo-askpass                            Internal SUDO_ASKPASS entrypoint (invoked by sudo -A)`
+  sudo-askpass                            Internal SUDO_ASKPASS entrypoint (invoked by sudo -A)
+  browser-approve                         Request one-time Passkey approval for a browser action via stdin/stdout JSON`
 
 const (
 	defaultSystemAuthFieldID = "sealed_envelope"
@@ -53,13 +54,26 @@ type systemAuthSudoTarget struct {
 	TargetUser string `json:"target_user,omitempty"`
 }
 
+type systemAuthBrowserActionTarget struct {
+	ActionLabel       string `json:"action_label"`
+	InputsSummary     string `json:"inputs_summary,omitempty"`
+	Kind              string `json:"kind"`
+	OAuthClient       string `json:"oauth_client,omitempty"`
+	OAuthRedirectHost string `json:"oauth_redirect_host,omitempty"`
+	OAuthScopes       string `json:"oauth_scopes,omitempty"`
+	Origin            string `json:"origin"`
+	PageSummary       string `json:"page_summary,omitempty"`
+	PageTitle         string `json:"page_title"`
+	Path              string `json:"path"`
+}
+
 type systemAuthCreateRequest struct {
 	Action          string            `json:"action"`
 	Client          clientObservation `json:"client"`
-	ExpectedVersion int64             `json:"expected_version"`
-	FieldID         string            `json:"field_id"`
+	ExpectedVersion int64             `json:"expected_version,omitempty"`
+	FieldID         string            `json:"field_id,omitempty"`
 	IdempotencyKey  string            `json:"idempotency_key"`
-	ItemID          string            `json:"item_id"`
+	ItemID          string            `json:"item_id,omitempty"`
 	Target          any               `json:"target"`
 }
 
@@ -100,6 +114,8 @@ func runSystemAuth(args []string, config cliConfig, deps dependencies) error {
 		return runSystemAuthSudo(args[1:], config, deps)
 	case "sudo-askpass":
 		return runSystemAuthSudoAskpass(args[1:], config, deps)
+	case "browser-approve":
+		return runSystemAuthBrowserApprove(args[1:], config, deps)
 	default:
 		return fmt.Errorf("unknown system-auth subcommand %q\n\n%s", args[0], systemAuthUsage)
 	}
@@ -835,4 +851,205 @@ func parseSudoTargetUser(cmdLine string) string {
 		}
 	}
 	return "root"
+}
+
+func emitJSONLine(w interface{ Write([]byte) (int, error) }, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	_, _ = w.Write(append(data, '\n'))
+}
+
+func runSystemAuthBrowserApprove(args []string, config cliConfig, deps dependencies) error {
+	if len(args) != 0 {
+		return errors.New("usage: may [global flags] system-auth browser-approve")
+	}
+	credential, err := deps.keychain.Load()
+	if err != nil {
+		return err
+	}
+	manual, err := manualLocalFallbackForRequester(config.origin, credential)
+	if err != nil {
+		return err
+	}
+	if manual {
+		return errors.New("browser-approve is unavailable in manual local fallback mode")
+	}
+	client, err := newAPIClient(config.origin, credential, deps.httpClient)
+	if err != nil {
+		return err
+	}
+
+	scanner := bufio.NewScanner(deps.stdin)
+	scanner.Buffer(make([]byte, 32*1024), 256*1024)
+	if !scanner.Scan() {
+		return errors.New("missing browser action target JSON on stdin")
+	}
+	var target systemAuthBrowserActionTarget
+	if err := json.Unmarshal(scanner.Bytes(), &target); err != nil {
+		return fmt.Errorf("invalid browser action target JSON: %w", err)
+	}
+	target.Kind = "browser.action"
+	if target.Origin == "" || target.Path == "" || target.PageTitle == "" || target.ActionLabel == "" {
+		return errors.New("browser action target requires origin, path, page_title, and action_label")
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	caller := callingApplicationContext(config, deps)
+	defer caller.Evidence.close()
+	idempotencyKey, err := newUUIDv7(time.Now())
+	if err != nil {
+		return err
+	}
+	reqBody := systemAuthCreateRequest{
+		Action:         "system.auth",
+		Client:         caller.Observation,
+		IdempotencyKey: idempotencyKey,
+		Target:         target,
+	}
+	var created requestStatusResponse
+	if err := client.doApplicationJSON(ctx, http.MethodPost, "/v1/requests", reqBody, &created, caller); err != nil {
+		return fmt.Errorf("create browser-approve request: %w", err)
+	}
+	path := "/v1/requests/" + created.RequestID
+	code := strings.ToUpper(created.RequestID[:8])
+	emitJSONLine(deps.stdout, map[string]string{
+		"code":       code,
+		"event":      "pending",
+		"request_id": created.RequestID,
+	})
+
+	cancelPending := true
+	defer func() {
+		if !cancelPending {
+			return
+		}
+		cancelCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = client.doCapabilityJSON(cancelCtx, http.MethodPost, path+"/system-auth-result",
+			systemAuthResultRequest{Outcome: "cancelled"}, nil, created.PollToken)
+	}()
+
+	// Monitor stdin for cancellation while waiting for approval, and capture the receipt line afterward.
+	stdinLines := make(chan string, 2)
+	go func() {
+		defer close(stdinLines)
+		for scanner.Scan() {
+			stdinLines <- scanner.Text()
+		}
+	}()
+
+	waitCtx, endWait, err := approvalWaitContextFrom(ctx, created.ExpiresAt, config.timeout)
+	if err != nil {
+		return err
+	}
+	defer endWait()
+
+	pollCtx, cancelPoll := context.WithCancel(waitCtx)
+	defer cancelPoll()
+
+	var preReceipt *systemAuthResultRequest
+	callerDisconnected := false
+	approvalDone := make(chan struct{})
+	monitorDone := make(chan struct{})
+	go func() {
+		defer close(monitorDone)
+		select {
+		case <-approvalDone:
+			return
+		case line, ok := <-stdinLines:
+			if !ok {
+				callerDisconnected = true
+				cancelPoll()
+				return
+			}
+			var r systemAuthResultRequest
+			if err := json.Unmarshal([]byte(line), &r); err == nil && r.Outcome == "cancelled" {
+				preReceipt = &r
+				cancelPoll()
+				return
+			}
+		}
+	}()
+
+	var deadline time.Time
+	status, err := pollStatus(pollCtx, config.pollInterval, func() (string, error) {
+		var current requestStatusResponse
+		if err := client.doPollingJSON(pollCtx, path+"/status", created.PollToken, &current); err != nil {
+			return "", err
+		}
+		switch current.Status {
+		case "approved":
+			if current.AuthorizationSource != "pwa-interactive" {
+				return "", errors.New("browser-approve requires interactive Passkey approval")
+			}
+			until, parseErr := time.Parse(time.RFC3339Nano, current.AuthorizedUntil)
+			if parseErr != nil {
+				return "", errors.New("invalid approval deadline")
+			}
+			deadline = until
+		case "pending":
+		case "rejected", "expired", "error":
+			cancelPending = false
+		default:
+			return "", fmt.Errorf("unexpected status %q", current.Status)
+		}
+		return current.Status, nil
+	})
+	close(approvalDone)
+	<-monitorDone
+	if err != nil {
+		if callerDisconnected || preReceipt != nil {
+			return errors.New("browser action cancelled before approval")
+		}
+		return err
+	}
+	if status != "approved" || !deadline.After(time.Now()) {
+		return errors.New("browser action approval is no longer valid")
+	}
+
+	execCtx, endExec := context.WithDeadline(ctx, deadline)
+	defer endExec()
+	cancelPending = false
+	var claimResp map[string]any
+	if err := client.doCapabilityJSON(execCtx, http.MethodPost, path+"/consume", consumeRequest{}, &claimResp, created.PollToken); err != nil {
+		return fmt.Errorf("claim browser-approve authorization: %w", err)
+	}
+	emitJSONLine(deps.stdout, map[string]string{
+		"authorized_until": deadline.Format(time.RFC3339Nano),
+		"event":            "approved",
+		"request_id":       created.RequestID,
+	})
+
+	// Wait for local execution receipt from stdin
+	var receipt systemAuthResultRequest
+	select {
+	case line, ok := <-stdinLines:
+		if !ok {
+			receipt = systemAuthResultRequest{Outcome: "failed", Detail: "caller_disconnected"}
+		} else if err := json.Unmarshal([]byte(line), &receipt); err != nil ||
+			(receipt.Outcome != "completed" && receipt.Outcome != "failed" && receipt.Outcome != "cancelled") {
+			receipt = systemAuthResultRequest{Outcome: "failed", Detail: "invalid_receipt"}
+		}
+	case <-execCtx.Done():
+		return errors.New("browser action receipt timed out; check Activity before retrying")
+	}
+
+	var finalResp requestStatusResponse
+	if err := client.doCapabilityJSON(execCtx, http.MethodPost, path+"/system-auth-result", receipt, &finalResp, created.PollToken); err != nil {
+		return errors.New("browser action result unknown on Gateway; check Activity before retrying")
+	}
+	emitJSONLine(deps.stdout, map[string]string{
+		"event":      "finished",
+		"outcome":    receipt.Outcome,
+		"request_id": created.RequestID,
+		"status":     finalResp.Status,
+	})
+	if receipt.Outcome != "completed" {
+		return fmt.Errorf("browser action did not complete (%s)", receipt.Outcome)
+	}
+	return nil
 }

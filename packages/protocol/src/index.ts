@@ -62,13 +62,22 @@ export type ApplicationRecognition =
   | "unverified";
 
 export interface SystemAuthSummary {
+  actionLabel?: string;
   command?: string;
   cwd?: string;
   initiator?: string;
   initiatorSigningId?: string;
   initiatorTeamId?: string;
   initiatorVerified?: boolean;
+  inputsSummary?: string;
   kind: import("./v1.js").SystemAuthKind;
+  oauthClient?: string;
+  oauthRedirectHost?: string;
+  oauthScopes?: string;
+  origin?: string;
+  pageSummary?: string;
+  pageTitle?: string;
+  path?: string;
   reason?: string;
   scopeSummary?: string;
   targetUser?: string;

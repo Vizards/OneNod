@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -40,5 +42,27 @@ func TestCatalogHasField(t *testing.T) {
 	}
 	if catalogHasField(item, "password") {
 		t.Fatal("unexpected match for missing field")
+	}
+}
+
+func TestBrowserActionRequestOmitsVaultFields(t *testing.T) {
+	req := systemAuthCreateRequest{
+		Action:         "system.auth",
+		IdempotencyKey: "01950000-0000-7000-8000-000000000001",
+		Target: systemAuthBrowserActionTarget{
+			ActionLabel: "Allow",
+			Kind:        "browser.action",
+			Origin:      "https://dash.cloudflare.com",
+			PageTitle:   "Authorize Wrangler",
+			Path:        "/oauth2/auth",
+		},
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	if strings.Contains(s, "item_id") || strings.Contains(s, "field_id") || strings.Contains(s, "expected_version") {
+		t.Fatalf("browser.action request unexpectedly serialized Vault fields: %s", s)
 	}
 }

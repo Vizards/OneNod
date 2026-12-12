@@ -102,25 +102,45 @@ export function normalizeRequestSummary(value: unknown): RequestSummary {
 function normalizeSystemAuthSummary(value: unknown): SystemAuthSummary | undefined {
   if (!isRecord(value)) return undefined;
   const kind = readString(value, "kind");
-  if (kind !== "macos.dialog" && kind !== "macos.sudo") return undefined;
+  if (kind !== "macos.dialog" && kind !== "macos.sudo" && kind !== "browser.action") {
+    return undefined;
+  }
+  const actionLabel = readString(value, "action_label");
   const command = readString(value, "command");
   const cwd = readString(value, "cwd");
   const initiator = readString(value, "initiator");
   const initiatorSigningId = readString(value, "initiator_signing_id");
   const initiatorTeamId = readString(value, "initiator_team_id");
   const initiatorVerified = readBoolean(value, "initiator_verified");
+  const inputsSummary = readString(value, "inputs_summary");
+  const oauthClient = readString(value, "oauth_client");
+  const oauthRedirectHost = readString(value, "oauth_redirect_host");
+  const oauthScopes = readString(value, "oauth_scopes");
+  const origin = readString(value, "origin");
+  const pageSummary = readString(value, "page_summary");
+  const pageTitle = readString(value, "page_title");
+  const path = readString(value, "path");
   const reason = readString(value, "reason");
   const scopeSummary = readString(value, "scope_summary");
   const targetUser = readString(value, "target_user");
   const vaultItemTitle = readString(value, "vault_item_title");
   return {
+    ...(actionLabel ? { actionLabel } : {}),
     ...(command ? { command } : {}),
     ...(cwd ? { cwd } : {}),
     ...(initiator ? { initiator } : {}),
     ...(initiatorSigningId ? { initiatorSigningId } : {}),
     ...(initiatorTeamId ? { initiatorTeamId } : {}),
     ...(initiatorVerified !== undefined ? { initiatorVerified } : {}),
+    ...(inputsSummary ? { inputsSummary } : {}),
     kind,
+    ...(oauthClient ? { oauthClient } : {}),
+    ...(oauthRedirectHost ? { oauthRedirectHost } : {}),
+    ...(oauthScopes ? { oauthScopes } : {}),
+    ...(origin ? { origin } : {}),
+    ...(pageSummary ? { pageSummary } : {}),
+    ...(pageTitle ? { pageTitle } : {}),
+    ...(path ? { path } : {}),
     ...(reason ? { reason } : {}),
     ...(scopeSummary ? { scopeSummary } : {}),
     ...(targetUser ? { targetUser } : {}),

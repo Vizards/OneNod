@@ -140,3 +140,60 @@ test("system.auth metadata round-trips into request summary, detail facts, and u
   assert.equal(timedOut.error_code, "execution_outcome_unknown");
   assert.equal(projectHumanRequestSummary(timedOut).status, "unknown");
 });
+
+test("parseSystemAuthTarget validates generic browser.action OAuth/consent targets", () => {
+  const browser = parseSystemAuthTarget({
+    action_label: "Allow",
+    inputs_summary: "code=ABCD-1234",
+    kind: "browser.action",
+    oauth_client: "wrangler-cli",
+    oauth_redirect_host: "localhost:8976",
+    oauth_scopes: "account:read workers_scripts:write",
+    origin: "https://dash.cloudflare.com",
+    page_summary: "Wrangler wants access to your Cloudflare account.",
+    page_title: "Authorize Wrangler · Cloudflare",
+    path: "/oauth2/auth",
+  });
+  assert.equal(browser.kind, "browser.action");
+  assert.equal(systemAuthTitle(browser), "dash.cloudflare.com · Allow");
+  assert.equal(systemAuthFieldLabel(browser), "Authorize Wrangler · Cloudflare");
+
+  const encoded = encodeSystemAuthOperationSummary(browser);
+  const decoded = parseSystemAuthOperationSummary(encoded);
+  assert.ok(decoded);
+  assert.equal(decoded.kind, "browser.action");
+  assert.equal(decoded.oauth_client, "wrangler-cli");
+  assert.equal(decoded.vault_item_title, undefined);
+  const facts = systemAuthMetadataFacts(decoded);
+  assert.ok(facts.some((f) => f.label === "Site" && f.value === "https://dash.cloudflare.com/oauth2/auth"));
+  assert.ok(facts.some((f) => f.label === "Non-secret input" && f.value === "code=ABCD-1234"));
+
+  assert.throws(
+    () =>
+      parseSystemAuthTarget({
+        action_label: "Allow",
+        kind: "browser.action",
+        origin: "javascript:alert(1)",
+        page_title: "Bad",
+        path: "/oauth",
+      }),
+    (error: unknown) =>
+      error instanceof GatewayHttpError &&
+      error.code === "system_auth_target_invalid" &&
+      error.status === 400,
+  );
+  assert.throws(
+    () =>
+      parseSystemAuthTarget({
+        action_label: "Allow",
+        kind: "browser.action",
+        origin: "https://dash.cloudflare.com/extra",
+        page_title: "Bad",
+        path: "/oauth",
+      }),
+    (error: unknown) =>
+      error instanceof GatewayHttpError &&
+      error.code === "system_auth_target_invalid" &&
+      error.status === 400,
+  );
+});

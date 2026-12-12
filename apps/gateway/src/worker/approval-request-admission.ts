@@ -603,23 +603,32 @@ export class ApprovalRequestAdmission {
     lockGeneration: number,
     context: ValidatedClientObservation,
   ): Promise<Response> {
-    assertExactKeys(body, [
-      "action",
-      "client",
-      "expected_version",
-      "field_id",
-      "idempotency_key",
-      "item_id",
-      "target",
-    ]);
-    const itemId = safeIdentifier(body.item_id, "item_id");
-    const fieldId = safeIdentifier(body.field_id, "field_id");
-    const expectedVersion = safePositiveInteger(
-      body.expected_version,
-      "expected_version",
-    );
-    const idempotencyKey = safeIdentifier(body.idempotency_key, "idempotency_key");
     const target = parseSystemAuthTarget(body.target);
+    const isBrowserAction = target.kind === "browser.action";
+    assertExactKeys(
+      body,
+      isBrowserAction
+        ? ["action", "client", "idempotency_key", "target"]
+        : [
+            "action",
+            "client",
+            "expected_version",
+            "field_id",
+            "idempotency_key",
+            "item_id",
+            "target",
+          ],
+    );
+    const itemId = isBrowserAction
+      ? "browser.action"
+      : safeIdentifier(body.item_id, "item_id");
+    const fieldId = isBrowserAction
+      ? "click"
+      : safeIdentifier(body.field_id, "field_id");
+    const expectedVersion = isBrowserAction
+      ? 1
+      : safePositiveInteger(body.expected_version, "expected_version");
+    const idempotencyKey = safeIdentifier(body.idempotency_key, "idempotency_key");
     const bodyHash = await canonicalJsonSha256Base64Url(body);
     const deviceId = requester.deviceId;
     const findExisting = () =>
@@ -651,11 +660,17 @@ export class ApprovalRequestAdmission {
     }
     const release = this.callbacks.reserveNewApproval(deviceId, false);
     try {
-      const metadata =
-        this.executor.cachedSecretMetadata(itemId, fieldId, expectedVersion) ??
-        (await this.executor.executeSecretMetadata(itemId, fieldId));
-      if (metadata.version !== expectedVersion) {
-        throw new GatewayHttpError("item_stale", 409);
+      let vaultItemTitle: string | undefined;
+      let fieldType = "BROWSER";
+      if (!isBrowserAction) {
+        const metadata =
+          this.executor.cachedSecretMetadata(itemId, fieldId, expectedVersion) ??
+          (await this.executor.executeSecretMetadata(itemId, fieldId));
+        if (metadata.version !== expectedVersion) {
+          throw new GatewayHttpError("item_stale", 409);
+        }
+        vaultItemTitle = metadata.item_title;
+        fieldType = metadata.field_type;
       }
       const requestId = crypto.randomUUID();
       const row = this.ctx.storage.transactionSync(() => {
@@ -691,8 +706,8 @@ export class ApprovalRequestAdmission {
           expected_version: expectedVersion,
           expires_at: now + APPROVAL_TTL_MS,
           field_id: fieldId,
-          field_label: systemAuthFieldLabel(target, metadata.item_title),
-          field_type: metadata.field_type,
+          field_label: systemAuthFieldLabel(target, vaultItemTitle),
+          field_type: fieldType,
           id: requestId,
           idempotency_key: idempotencyKey,
           item_id: itemId,
@@ -714,7 +729,7 @@ export class ApprovalRequestAdmission {
             (request_id, operation_summary, payload_aad, payload_ciphertext, payload_digest, payload_iv)
            VALUES (?, ?, NULL, NULL, NULL, NULL)`,
           requestId,
-          encodeSystemAuthOperationSummary(target, metadata.item_title),
+          encodeSystemAuthOperationSummary(target, vaultItemTitle),
         );
         this.callbacks.audit("request_created", requestId, deviceId);
         return record;
@@ -722,15 +737,23 @@ export class ApprovalRequestAdmission {
       const created = row.id === requestId;
       if (created) {
         this.notifications.broadcastHumanEvent("request.changed", requestId);
-        this.notifications.queueApprovalPush({
-          body: target.kind === "macos.sudo"
+        const pushTitle =
+          target.kind === "macos.sudo"
+            ? "sudo approval requested"
+            : target.kind === "browser.action"
+              ? "Browser approval requested"
+              : "Mac system auth requested";
+        const pushBody =
+          target.kind === "macos.sudo"
             ? `${requester.displayName}: ${target.command.slice(0, 120)}`
-            : `${requester.displayName}: ${target.initiator} — ${target.reason.slice(0, 100)}`,
+            : target.kind === "browser.action"
+              ? `${requester.displayName}: ${systemAuthTitle(target)} — ${target.page_title.slice(0, 100)}`
+              : `${requester.displayName}: ${target.initiator} — ${target.reason.slice(0, 100)}`;
+        this.notifications.queueApprovalPush({
+          body: pushBody,
           requestId,
           tag: "request-" + requestId,
-          title: target.kind === "macos.sudo"
-            ? "sudo approval requested"
-            : "Mac system auth requested",
+          title: pushTitle,
           url: "/requests#request-" + requestId,
         });
       }

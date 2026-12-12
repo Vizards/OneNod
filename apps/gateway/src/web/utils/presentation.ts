@@ -83,6 +83,15 @@ export function approvalQuestion(request: RequestSummary): string {
       if (request.systemAuth?.kind === "macos.sudo") {
         return `Allow sudo on ${request.requesterName}?`;
       }
+      if (request.systemAuth?.kind === "browser.action") {
+        let host = request.systemAuth.origin ?? "browser";
+        try {
+          if (request.systemAuth.origin) host = new URL(request.systemAuth.origin).host;
+        } catch {
+          // keep fallback host
+        }
+        return `Allow “${request.systemAuth.actionLabel ?? "confirm"}” on ${host}?`;
+      }
       return `Allow ${request.systemAuth?.initiator ?? application} system auth on ${request.requesterName}?`;
     case "system.auth.check":
       return `Run a Mac check for ${application}?`;

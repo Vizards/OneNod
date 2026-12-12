@@ -245,6 +245,16 @@ export class ApprovalExecution {
     this.callbacks.audit("system_auth_claimed", row.id, requester.deviceId);
     this.callbacks.broadcastHumanEvent("request.changed", row.id);
 
+    // Browser action approvals carry no Vault secret; the extension performs
+    // the approved click and reports the final receipt via /system-auth-result.
+    if (row.item_id === "browser.action" && row.field_id === "click") {
+      return json({
+        ok: true,
+        request_id: row.id,
+        status: "executing",
+      });
+    }
+
     let result: SecretReadExecutorResult;
     try {
       result = await this.executor.executeSecretRead(row);

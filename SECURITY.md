@@ -117,6 +117,15 @@ Executor:
   AX dialog/process liveness immediately before decrypting in memory, writes
   directly to the `AXSecureTextField` (never the clipboard) or `sudo` Askpass
   pipe, and zeroes memory immediately.
+- OneNod-approved browser confirmations (`browser.action`, invoked via
+  `form-fill click` and `may system-auth browser-approve`) reuse the same
+  interactive Passkey approval and receipt lifecycle without accessing the
+  `Agent` Vault or Executor. The Chrome extension—not the calling agent—reads
+  the real `http:`/`https:` origin, path, document title, standard OAuth query
+  parameters, visible summary, and button label during preparation, rejects
+  `input[type=password]` for `--input`, re-verifies the exact tab, document,
+  URL, and locked DOM controls immediately before clicking, and reports the
+  execution receipt back to the Gateway.
 
 ### Optional Beholder authority
 

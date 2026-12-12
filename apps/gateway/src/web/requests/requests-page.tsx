@@ -357,7 +357,9 @@ function RequestCard({ now, request }: { now: number; request: RequestSummary })
             <span className="min-w-0 font-medium [overflow-wrap:anywhere]">
               {request.systemAuth.kind === "macos.sudo"
                 ? `sudo${request.systemAuth.targetUser ? ` as ${request.systemAuth.targetUser}` : ""}`
-                : request.systemAuth.initiator ?? "macOS system dialog"}
+                : request.systemAuth.kind === "browser.action"
+                  ? `${request.systemAuth.origin ?? ""}${request.systemAuth.path ?? ""}`
+                  : request.systemAuth.initiator ?? "macOS system dialog"}
             </span>
             <code className="font-mono text-base font-semibold tracking-wider">
               {request.requestId.slice(0, 8).toUpperCase()}
@@ -367,6 +369,38 @@ function RequestCard({ now, request }: { now: number; request: RequestSummary })
             <pre className="overflow-x-auto rounded-control border border-subtle bg-background/70 px-2.5 py-2 font-mono text-xs leading-5 text-foreground whitespace-pre-wrap break-all">
               {request.systemAuth.command}
             </pre>
+          ) : null}
+          {request.systemAuth.kind === "browser.action" ? (
+            <>
+              {request.systemAuth.pageTitle ? (
+                <p className="text-sm font-medium leading-5 text-foreground [overflow-wrap:anywhere]">
+                  {request.systemAuth.pageTitle}
+                </p>
+              ) : null}
+              {request.systemAuth.oauthClient || request.systemAuth.oauthScopes || request.systemAuth.oauthRedirectHost ? (
+                <div className="grid gap-1 rounded-control border border-subtle bg-background/60 px-2.5 py-2 text-xs text-secondary [overflow-wrap:anywhere]">
+                  {request.systemAuth.oauthClient ? (
+                    <span>OAuth client: <strong className="font-mono text-foreground">{request.systemAuth.oauthClient}</strong></span>
+                  ) : null}
+                  {request.systemAuth.oauthScopes ? (
+                    <span>Requested scope: <span className="text-foreground">{request.systemAuth.oauthScopes}</span></span>
+                  ) : null}
+                  {request.systemAuth.oauthRedirectHost ? (
+                    <span>Redirect host: <span className="font-mono text-foreground">{request.systemAuth.oauthRedirectHost}</span></span>
+                  ) : null}
+                </div>
+              ) : null}
+              {request.systemAuth.inputsSummary ? (
+                <p className="font-mono text-xs text-foreground [overflow-wrap:anywhere]">
+                  Input: {request.systemAuth.inputsSummary}
+                </p>
+              ) : null}
+              {request.systemAuth.pageSummary ? (
+                <p className="text-xs leading-5 text-secondary [overflow-wrap:anywhere]">
+                  {request.systemAuth.pageSummary}
+                </p>
+              ) : null}
+            </>
           ) : null}
           {request.systemAuth.reason ? (
             <p className="text-sm leading-5 text-foreground [overflow-wrap:anywhere]">
