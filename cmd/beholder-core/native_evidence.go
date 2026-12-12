@@ -16,10 +16,16 @@ import (
 	"time"
 )
 
+type nativeRuntimeRule struct {
+	path   string
+	cdhash string
+	isDir  bool
+}
+
 type nativeEvidenceStore struct {
 	harness  string
 	root     *os.Root
-	runtimes map[string]string
+	runtimes []nativeRuntimeRule
 	sessions map[string]*nativeSession
 }
 
@@ -74,21 +80,44 @@ func newNativeEvidenceStore(harness, root string, registrations []string) (*nati
 	if (harness != "agy" && harness != "claude") || !filepath.IsAbs(root) {
 		return nil, errors.New("missing native session root or runtime")
 	}
-	runtimes := map[string]string{}
+	var runtimes []nativeRuntimeRule
+	seenByPath := map[string]nativeRuntimeRule{}
 	for _, v := range registrations {
-		hash, path, ok := strings.Cut(v, "=")
-		digest, err := hex.DecodeString(hash)
-		if !ok || err != nil || len(digest) != 20 || !filepath.IsAbs(path) {
-			return nil, errors.New("invalid native runtime registration")
+		var hash, rawPath string
+		if before, after, hasEq := strings.Cut(v, "="); hasEq {
+			digest, err := hex.DecodeString(before)
+			if err != nil || len(digest) != 20 || !filepath.IsAbs(after) {
+				return nil, errors.New("invalid native runtime registration")
+			}
+			hash = strings.ToLower(before)
+			rawPath = after
+		} else {
+			if !filepath.IsAbs(v) {
+				return nil, errors.New("invalid native runtime registration")
+			}
+			rawPath = v
 		}
-		path, err = filepath.EvalSymlinks(path)
+		resolved, err := filepath.EvalSymlinks(rawPath)
 		if err != nil {
 			return nil, err
 		}
-		if old := runtimes[path]; old != "" && old != strings.ToLower(hash) {
-			return nil, errors.New("conflicting native runtime registration")
+		resolved = filepath.Clean(resolved)
+		info, err := os.Stat(resolved)
+		if err != nil {
+			return nil, err
 		}
-		runtimes[path] = strings.ToLower(hash)
+		if hash != "" && info.IsDir() {
+			return nil, errors.New("cdhash runtime pin must reference an executable file")
+		}
+		rule := nativeRuntimeRule{path: resolved, cdhash: hash, isDir: info.IsDir()}
+		if existing, exists := seenByPath[resolved]; exists {
+			if existing != rule {
+				return nil, errors.New("conflicting native runtime registration")
+			}
+			continue
+		}
+		seenByPath[resolved] = rule
+		runtimes = append(runtimes, rule)
 	}
 	dir, err := os.OpenRoot(root)
 	if err != nil {
@@ -96,9 +125,64 @@ func newNativeEvidenceStore(harness, root string, registrations []string) (*nati
 	}
 	return &nativeEvidenceStore{harness: harness, root: dir, runtimes: runtimes, sessions: map[string]*nativeSession{}}, nil
 }
+
+func (r nativeRuntimeRule) matchesPath(execPath string) bool {
+	if execPath == "" {
+		return false
+	}
+	clean := filepath.Clean(execPath)
+	if !r.isDir {
+		return clean == r.path
+	}
+	if r.path == string(filepath.Separator) {
+		return filepath.IsAbs(clean)
+	}
+	return strings.HasPrefix(clean, r.path+string(filepath.Separator))
+}
+
+func (r nativeRuntimeRule) overlaps(other nativeRuntimeRule) bool {
+	if r.path == other.path {
+		return true
+	}
+	if r.isDir && r.matchesPath(other.path) {
+		return true
+	}
+	if other.isDir && other.matchesPath(r.path) {
+		return true
+	}
+	return false
+}
+
+func (s *nativeEvidenceStore) matchRuntime(execPath string) (nativeRuntimeRule, bool) {
+	if execPath == "" || len(s.runtimes) == 0 {
+		return nativeRuntimeRule{}, false
+	}
+	// Prefer exact file pins over directory prefixes if both are configured.
+	var dirMatch *nativeRuntimeRule
+	for i := range s.runtimes {
+		rule := s.runtimes[i]
+		if rule.matchesPath(execPath) {
+			if !rule.isDir {
+				return rule, true
+			}
+			if dirMatch == nil || len(rule.path) > len(dirMatch.path) {
+				matched := rule
+				dirMatch = &matched
+			}
+		}
+	}
+	if dirMatch != nil {
+		return *dirMatch, true
+	}
+	return nativeRuntimeRule{}, false
+}
+
 func (s *nativeEvidenceStore) runtimeIndex(peer processChain) int {
 	for i, node := range peer.Nodes {
-		if s.sessions[rawProcessRef(node)] != nil || s.runtimes[node.Path] != "" {
+		if s.sessions[rawProcessRef(node)] != nil {
+			return i
+		}
+		if _, ok := s.matchRuntime(node.Path); ok {
 			return i
 		}
 	}
@@ -362,8 +446,8 @@ func (b *broker) admitNative(store *nativeEvidenceStore, peer processChain, nonc
 		return responseWithError(r, store.harness+"-runtime-unverified")
 	}
 	runtime, execution := peer.Nodes[idx], peer.Nodes[idx-1]
-	hash := store.runtimes[runtime.Path]
-	verified := hash != "" && verifiedNativeRuntime(store.harness, runtime, hash)
+	rule, matched := store.matchRuntime(runtime.Path)
+	verified := matched && verifiedNativeRuntime(store.harness, runtime, rule.cdhash)
 	key := rawProcessRef(runtime)
 	s := store.sessions[key]
 	if s == nil || s.conflict || len(s.active) != 1 {
@@ -438,7 +522,7 @@ func (b *broker) admitNative(store *nativeEvidenceStore, peer processChain, nonc
 			!b.processAlive(peer.Nodes[0]) || !b.processAlive(execution) || !b.processAlive(runtime) || b.now().Sub(tool.opened) > 5*time.Minute {
 			return false
 		}
-		if verified && !verifiedNativeRuntime(store.harness, runtime, hash) {
+		if verified && !verifiedNativeRuntime(store.harness, runtime, rule.cdhash) {
 			return false
 		}
 		if store.harness == "agy" {
@@ -473,7 +557,10 @@ func (b *broker) nativeForPeer(peer processChain) *nativeEvidenceStore {
 	// Select the nearest observed runtime by kernel identity, including nested harnesses.
 	for _, node := range peer.Nodes {
 		for _, s := range b.nativeStores {
-			if s.sessions[rawProcessRef(node)] != nil || s.runtimes[node.Path] != "" {
+			if s.sessions[rawProcessRef(node)] != nil {
+				return s
+			}
+			if _, ok := s.matchRuntime(node.Path); ok {
 				return s
 			}
 		}
