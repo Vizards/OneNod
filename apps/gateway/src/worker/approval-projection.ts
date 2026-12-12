@@ -52,6 +52,10 @@ export function readOnlyRequestState(row: RequestRow, now: number): RequestRow {
   ) {
     return { ...row, status: "expired" };
   }
+  if (row.action === "system.auth.check" && row.status === "executing" &&
+      (row.authorized_until ?? 0) <= now) {
+    return { ...row, status: "error", error_code: "execution_outcome_unknown" };
+  }
   return row;
 }
 
@@ -94,7 +98,7 @@ export function projectHumanRequestSummary(row: RequestRow) {
     expires_at: iso(row.expires_at),
     request_id: row.id,
     requester_name: row.requester_name,
-    status: uiRequestState(row.status),
+    status: uiRequestState(row),
     target_label: mutationTargetLabel(row),
     verified_version: row.expected_version,
   };
@@ -118,7 +122,7 @@ export function projectHumanActivitySummary(row: RequestActivityRow) {
     expires_at: iso(row.expires_at),
     request_id: row.request_id,
     requester_name: row.requester_name,
-    status: uiRequestState(row.status),
+    status: uiRequestState(row),
     target_label:
       row.action === "secret.read" || row.action === "credential.use"
         ? `${row.item_title} · ${row.field_label}`
@@ -200,6 +204,7 @@ function projectApprovalAction(value: string) {
     value === "item.create" ||
     value === "item.patch" ||
     value === "item.archive" ||
+    value === "system.auth.check" ||
     value === "ssh.sign"
   ) {
     return value;
@@ -209,6 +214,7 @@ function projectApprovalAction(value: string) {
 
 function mutationTargetLabel(row: RequestRow): string {
   if (
+    row.action === "system.auth.check" ||
     row.action === "item.create" ||
     row.action === "item.patch" ||
     row.action === "item.archive" ||
@@ -269,8 +275,17 @@ export function publicRequestState(value: string): RequestState {
   return "error";
 }
 
-function uiRequestState(value: string) {
-  switch (publicRequestState(value)) {
+function uiRequestState(row: RequestRow | RequestActivityRow) {
+  if (row.action === "system.auth.check") {
+    if (row.status === "executing") return "checking";
+    if (row.status === "consumed") return "verified";
+    if (row.status === "error") {
+      if (row.error_code === "check_cancelled") return "cancelled";
+      if (row.error_code === "check_failed") return "failed";
+      return "unknown";
+    }
+  }
+  switch (publicRequestState(row.status)) {
     case "pending": return "pending";
     case "approved": return "approved";
     case "consumed": return "consumed";

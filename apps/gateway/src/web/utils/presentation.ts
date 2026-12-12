@@ -14,6 +14,11 @@ export { formatCountdown, shortIdentifier } from "./presentation-core";
 export const statusCopy: Record<ApprovalStatus, string> = {
   approved: "Approved",
   consumed: "Released",
+  checking: "Waiting for Mac",
+  verified: "Challenge verified",
+  cancelled: "Cancelled",
+  failed: "Check failed",
+  unknown: "Result unknown",
   authenticating: "Authenticating",
   denied: "Denied",
   error: "Needs attention",
@@ -25,6 +30,11 @@ export const statusCopy: Record<ApprovalStatus, string> = {
 export const statusClass: Record<ApprovalStatus, string> = {
   approved: "border-success-border bg-success-muted text-success",
   consumed: "border-success-border bg-success-muted text-success",
+  checking: "border-focus/40 bg-focus/10 text-focus",
+  verified: "border-success-border bg-success-muted text-success",
+  cancelled: "border-subtle bg-muted text-secondary",
+  failed: "border-danger-border bg-danger-muted text-danger-text",
+  unknown: "border-warning-border bg-warning-muted text-warning",
   authenticating: "border-focus/40 bg-focus/10 text-focus",
   denied: "border-danger-border bg-danger-muted text-danger-text",
   error: "border-danger-border bg-danger-muted text-danger-text",
@@ -54,6 +64,8 @@ export const secretAuthorizationDurations: SecretAuthorizationDuration[] = [
 
 export function approvalActionCopy(action: ApprovalAction): string {
   switch (action) {
+    case "system.auth.check":
+      return "One-time device check";
     case "credential.use":
       return "Use credential";
     case "secret.read":
@@ -86,6 +98,8 @@ export function applicationSignerCopy(
 export function approvalQuestion(request: RequestSummary): string {
   const application = request.client.application;
   switch (request.action) {
+    case "system.auth.check":
+      return `Run a Mac check for ${application}?`;
     case "credential.use":
       return `Allow ${application} to use “${request.targetLabel}”?`;
     case "secret.read":

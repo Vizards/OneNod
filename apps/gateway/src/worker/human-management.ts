@@ -15,6 +15,7 @@ import {
   PASSKEY_USER_HANDLE,
   PASSKEY_USER_NAME,
 } from "../passkey-identity.js";
+import { interruptSystemChecks } from "./system-auth-check.js";
 import {
   REJECT_QUEUED_REQUESTS_FOR_CREDENTIAL_SQL,
   REJECT_QUEUED_REQUESTS_FOR_REQUESTER_SQL,
@@ -349,6 +350,7 @@ export class HumanManagement {
       this.requestStore.clearPendingPayload(row.id);
       this.callbacks.audit("request_rejected_requester_revoked", row.id, requesterDeviceId);
     }
+    affected.push(...interruptSystemChecks(this.sql, requesterDeviceId));
     return affected.map((row) => row.id);
   }
 

@@ -9,8 +9,10 @@ import {
   type ItemMutationRequest,
   type SecretReadCreateRequest,
   type SshSignCreateRequest,
+  type SystemAuthCheckCreateRequest,
 } from "@onenod/protocol";
 
+import { sealSystemCheck } from "./system-auth-check.js";
 import { ownedBytes } from "../shared/owned-bytes.js";
 import {
   type CatalogExecutorItem,
@@ -211,7 +213,7 @@ export class ApprovalRequestAdmission {
     path: string,
   ): Promise<Response> {
     const signedBody = await readJsonObject<
-      (CredentialUseCreateRequest | SecretReadCreateRequest | ItemMutationRequest | SshSignCreateRequest) &
+      (CredentialUseCreateRequest | SecretReadCreateRequest | ItemMutationRequest | SshSignCreateRequest | SystemAuthCheckCreateRequest) &
         { beholder_authorization?: BeholderAuthorizationRequest }
     >(request);
     let rateReservation: RequestCreationReservation | undefined;
@@ -228,9 +230,18 @@ export class ApprovalRequestAdmission {
           rateReservation = this.callbacks.reserveRequestCreationRate(identity.deviceId, signedBody);
         },
       );
-      if (this.human.gatewayRuntimeState().locked === 1) {
+      const runtime = this.human.gatewayRuntimeState();
+      if (runtime.locked === 1) {
         this.callbacks.audit("locked_request_rejected", undefined, requester.deviceId);
         throw new GatewayHttpError("gateway_locked", 423);
+      }
+      // A diagnostic must always receive its own human decision. Validate the
+      // original signed body before removing any optional authority envelope.
+      if (signedBody.action === "system.auth.check") {
+        return await this.createSystemCheck(
+          signedBody, requester, runtime.lock_generation,
+          await verifiedClientObservation(signedBody.client, request, requester),
+        );
       }
       const separated = separateBeholderAuthorization(
         signedBody as unknown as Record<string, unknown>,
@@ -493,6 +504,116 @@ export class ApprovalRequestAdmission {
       }
     } finally {
       if (rateReservation) this.callbacks.releaseRequestCreationRate(rateReservation);
+    }
+  }
+
+  private async createSystemCheck(
+    body: SystemAuthCheckCreateRequest,
+    requester: RequesterIdentity,
+    lockGeneration: number,
+    context: ValidatedClientObservation,
+  ): Promise<Response> {
+    assertExactKeys(body, ["action", "client", "idempotency_key", "public_key"]);
+    if (context.identity.assurance !== "verified-code-signature" || context.beholder_diagnostic) {
+      throw new GatewayHttpError("check_application_invalid", 400);
+    }
+    const idempotencyKey = safeIdentifier(body.idempotency_key, "idempotency_key");
+    const bodyHash = await canonicalJsonSha256Base64Url(body);
+    const deviceId = requester.deviceId;
+    const requestId = crypto.randomUUID();
+    const release = this.callbacks.reserveNewApproval(deviceId, false);
+    try {
+      const { challenge, proofDigest } = await sealSystemCheck(
+        body.public_key, requestId, deviceId, bodyHash,
+      );
+      // Re-check mutable state after crypto and keep the idempotency lookup
+      // and the insert in the same synchronous transaction.
+      const row = this.ctx.storage.transactionSync(() => {
+        this.callbacks.assertStorageGrowthAllowed();
+        this.human.assertGatewayUnlocked();
+        if (this.human.gatewayRuntimeState().lock_generation !== lockGeneration) {
+          throw new GatewayHttpError("check_interrupted", 409);
+        }
+        this.requester.assertRequesterActive(deviceId);
+        const previous = this.first<{
+          authorization_source: string; body_hash: string; expires_at: number; id: string; status: string;
+        }>(
+          `SELECT id, status, expires_at, body_hash, authorization_source FROM requests
+           WHERE requester_device_id = ? AND idempotency_key = ?`,
+          deviceId, idempotencyKey,
+        );
+        if (previous) {
+          if (previous.body_hash !== bodyHash) throw new GatewayHttpError("idempotency_conflict", 409);
+          return previous;
+        }
+        const now = Date.now();
+        const record = {
+          action: body.action,
+          authorization_source: "pending",
+          application_scope_id: null,
+          authorized_until: null,
+          body_hash: bodyHash,
+          beholder_evidence_id: null,
+          beholder_key_id: null,
+          client_application: context.application,
+          client_source: context.source,
+          consumed_at: null,
+          created_at: now,
+          decided_at: null,
+          error_code: null,
+          execution_started_at: null,
+          expected_version: 1,
+          expires_at: now + APPROVAL_TTL_MS,
+          field_id: "challenge",
+          field_label: "Single use",
+          field_type: "CHECK",
+          id: requestId,
+          idempotency_key: idempotencyKey,
+          item_id: body.action,
+          item_title: "Mac check " + requestId.slice(0, 8).toUpperCase(),
+          legacy_ssh_signed_consume: 0,
+          requester_device_id: deviceId,
+          requester_name: requester.displayName,
+          secret_grant_id: null,
+          ssh_agent_instance_public_key: null,
+          ssh_grant_id: null,
+          ssh_scope_id: null,
+          ssh_scope_kind: null,
+          status: "pending",
+          ...applicationIdentityColumns(context.identity),
+        };
+        insertRequest(this.sql, record);
+        this.sql.exec(
+          `INSERT INTO request_operations
+            (request_id, operation_summary, payload_aad, payload_ciphertext, payload_digest, payload_iv)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          requestId, JSON.stringify([
+            { label: "Scope", value: "One random challenge. No Vault access or system privileges." },
+          ]), challenge.sender_key, challenge.ciphertext, proofDigest, challenge.iv,
+        );
+        this.callbacks.audit("request_created", requestId, deviceId);
+        return record;
+      });
+      const created = row.id === requestId;
+      if (created) {
+        this.notifications.broadcastHumanEvent("request.changed", requestId);
+        this.notifications.queueApprovalPush({
+          body: "Review a one-time device check. No passwords or system privileges.",
+          requestId,
+          tag: "request-" + requestId,
+          title: "Mac check requested",
+          url: "/requests#request-" + requestId,
+        });
+      }
+      return json({
+        expires_at: iso(row.expires_at),
+        authorization_source: row.authorization_source,
+        poll_token: await this.requester.requestPollingToken(row.id, deviceId),
+        request_id: row.id,
+        status: publicRequestState(row.status),
+      }, created ? 201 : 200);
+    } finally {
+      release();
     }
   }
 

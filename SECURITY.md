@@ -63,6 +63,35 @@ a process can alter the file or invoke the CLI. Local 1Password authorization
 remains the protection on this path. Older releases do not understand the mode
 file and therefore use their normal Gateway behavior after a rollback.
 
+### One-time Mac checks
+
+`may system-auth check` exercises the approval channel without requesting a
+Vault item, command, account password, or administrator rights. Each check
+requires a fresh Passkey decision for a verified calling application. It
+does not create a remembered grant or establish prior approval of that
+application. The check uses neither the Executor nor local fallback.
+
+The macOS CLI generates a temporary Secure Enclave P-256 key with
+device-only, when-unlocked access. It monitors console ownership and checks
+the caller again before using the challenge. The Gateway seals 32 random
+bytes to the request key using P-256 ECDH, HKDF-SHA256 and AES-256-GCM. The
+authenticated context includes the protocol version, request ID, requester
+ID, canonical request digest and sender key. The client returns an HMAC of
+that context under the random challenge. It has no interface for returning
+decrypted data.
+
+The signed requester and its polling capability can claim the encrypted
+challenge once. The Gateway records success only after checking the receipt
+within the original approval window. If a claim may have reached the client,
+a timeout, Gateway lock or requester revocation leaves the outcome unknown.
+A late receipt cannot restore the request.
+
+This verifies possession of the key for **one check**. The Gateway cannot
+independently attest how a requester created its key. A successful check
+does not authenticate the macOS user, prove permission to use a persistent
+key, approve another application's prompt or authorize a subsequent action.
+Never interpret it as an authentication token.
+
 ### Optional Beholder authority
 
 When a deployment explicitly enables `BEHOLDER_AUTHORITY_MODE=dogfood-v1`, a

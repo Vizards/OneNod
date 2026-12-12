@@ -356,10 +356,27 @@ function RequestCard({ now, request }: { now: number; request: RequestSummary })
       <h2 className="text-lg font-semibold leading-6 tracking-[-0.02em] [overflow-wrap:anywhere]">
         {approvalQuestion(request)}
       </h2>
+      {request.action === "system.auth.check" ? (
+        <>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-control bg-muted px-3 py-2">
+            <span className="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">
+              {request.requesterName}
+            </span>
+            <code className="font-mono text-base font-semibold tracking-wider">
+              {request.requestId.slice(0, 8).toUpperCase()}
+            </code>
+          </div>
+          <p className="mt-3 text-sm leading-5 text-secondary">
+            Match the code in the request. Approval covers one encrypted challenge.
+            No passwords, app sign-in, or administrator privileges.
+          </p>
+        </>
+      ) : null}
       <ApplicationIdentityDisclosure request={request} />
-      <BeholderReviewLink request={request} />
+      {request.action !== "system.auth.check" ? <BeholderReviewLink request={request} /> : null}
       <p className="mt-2 truncate text-xs text-secondary">
-        {request.requesterName} · {formatDateTime(request.createdAt)}
+        {request.action !== "system.auth.check" ? request.requesterName + " · " : ""}
+        {formatDateTime(request.createdAt)}
       </p>
       <div className="mt-4">
         {canDecide ? (
@@ -582,7 +599,7 @@ function ApprovalControls({
         >
           {decision.isPending && decision.variables?.decision === "approve"
             ? "Verifying…"
-            : "Approve"}
+            : request.action === "system.auth.check" ? "Approve once" : "Approve"}
         </button>
         {canRemember ? (
           <details className="group relative">

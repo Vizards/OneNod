@@ -558,6 +558,10 @@ export class ApprovalCoordinator extends DurableObject<Env> {
         decodeURIComponent(requesterStatus[1]!),
       );
     }
+    const checkResult = path.match(/^\/v1\/requests\/([^/]+)\/check-result$/u);
+    if (request.method === "POST" && checkResult) {
+      return this.execution.finishSystemCheck(request, path, decodeURIComponent(checkResult[1]!));
+    }
     const requesterConsume = path.match(
       /^\/v1\/requests\/([^/]+)\/consume$/u,
     );

@@ -1,3 +1,4 @@
+import { sha256Base64Url, type SystemAuthCheckResult } from "@onenod/protocol";
 import type {
   CredentialUseExecutorResult,
   ItemMutationExecutorResult,
@@ -14,6 +15,8 @@ import {
 import {
   GatewayHttpError,
   assertExactKeys,
+  constantTimeStringEquals,
+  safeBase64Url,
   isUncertainWriteFailure,
   json,
   readJsonObject,
@@ -61,13 +64,12 @@ export class ApprovalExecution {
       .toArray() as unknown as T[];
   }
 
-  async consumeApprovalRequest(
+  private async authorizedRequest(
     request: Request,
     path: string,
     requestId: string,
-  ): Promise<Response> {
-    const body = await readJsonObject(request);
-    assertExactKeys(body, []);
+    body: unknown,
+  ) {
     const requester = await this.callbacks.authenticateSignedRequest(
       request,
       path,
@@ -101,6 +103,20 @@ export class ApprovalExecution {
         requestId,
         requester.deviceId,
       );
+    }
+    return { row, requester };
+  }
+
+  async consumeApprovalRequest(
+    request: Request,
+    path: string,
+    requestId: string,
+  ): Promise<Response> {
+    const body = await readJsonObject(request);
+    assertExactKeys(body, []);
+    const { row, requester } = await this.authorizedRequest(request, path, requestId, body);
+    if (row.action === "system.auth.check") {
+      return this.claimSystemCheck(row);
     }
     if (row.action === "ssh.sign") {
       return this.consumeSshSign(row, requester);
@@ -176,6 +192,79 @@ export class ApprovalExecution {
       status: "consumed",
       value: result.value,
     });
+  }
+
+  private claimSystemCheck(row: RequestRow): Response {
+    const challenge = this.ctx.storage.transactionSync(() => {
+      this.human.assertGatewayUnlocked();
+      const now = Date.now();
+      const updated = this.rows<{ id: string }>(
+        `UPDATE requests SET status = 'executing', execution_started_at = ?
+         WHERE id = ? AND requester_device_id = ? AND action = 'system.auth.check'
+           AND status = 'approved' AND authorization_source = 'pwa-interactive'
+           AND authorized_until > ?
+         RETURNING id`,
+        now, row.id, row.requester_device_id, now,
+      );
+      if (updated.length !== 1) throw new GatewayHttpError("authorization_not_consumable", 409);
+      const op = this.requestStore.requestOperation(row.id);
+      if (!op.payload_ciphertext || !op.payload_iv || !op.payload_aad || !op.payload_digest) {
+        throw new GatewayHttpError("check_challenge_missing", 409);
+      }
+      // Keep only the receipt digest. A dropped claim cannot be retried.
+      this.sql.exec(
+        `UPDATE request_operations SET payload_ciphertext = NULL, payload_iv = NULL, payload_aad = NULL
+         WHERE request_id = ?`, row.id,
+      );
+      this.callbacks.audit("check_claimed", row.id, row.requester_device_id);
+      return {
+        request_id: row.id,
+        sender_key: op.payload_aad,
+        iv: op.payload_iv,
+        ciphertext: op.payload_ciphertext,
+      };
+    });
+    this.callbacks.broadcastHumanEvent("request.changed", row.id);
+    return json(challenge);
+  }
+
+  async finishSystemCheck(request: Request, path: string, requestId: string): Promise<Response> {
+    const body = await readJsonObject<SystemAuthCheckResult>(request);
+    const { row, requester } = await this.authorizedRequest(request, path, requestId, body);
+    if (row.action !== "system.auth.check") throw new GatewayHttpError("request_not_found", 404);
+    const { outcome } = body;
+    if (outcome !== "answered" && outcome !== "failed" && outcome !== "cancelled") {
+      throw new GatewayHttpError("request_schema_invalid", 400);
+    }
+    assertExactKeys(body, outcome === "answered" ? ["outcome", "proof"] : ["outcome"]);
+    const digest = outcome === "answered"
+      ? await sha256Base64Url(safeBase64Url(body.proof, 32, "proof"))
+      : undefined;
+    const status = this.ctx.storage.transactionSync(() => {
+      this.human.assertGatewayUnlocked();
+      const now = Date.now();
+      const expected = this.requestStore.requestOperation(requestId).payload_digest;
+      const valid = digest && expected && constantTimeStringEquals(digest, expected);
+      const cancelled = outcome === "cancelled";
+      const result = valid ? "consumed" : "error";
+      const code = valid ? null : cancelled ? "check_cancelled" : "check_failed";
+      const updated = this.rows<{ id: string }>(
+        `UPDATE requests SET status = ?, error_code = ?, consumed_at = ?, authorized_until = NULL
+         WHERE id = ? AND requester_device_id = ? AND action = 'system.auth.check'
+           AND ${cancelled
+             ? "((status = 'pending' AND expires_at > ?) OR (status = 'approved' AND authorized_until > ?))"
+             : "(status = 'executing' AND authorization_source = 'pwa-interactive' AND authorized_until > ?)"}
+         RETURNING id`,
+        result, code, valid ? now : null, requestId, requester.deviceId, now, ...(cancelled ? [now] : []),
+      );
+      if (updated.length !== 1) throw new GatewayHttpError("authorization_not_consumable", 409);
+      this.requestStore.clearPendingPayload(requestId);
+      this.callbacks.audit(code ?? "check_verified", requestId, requester.deviceId);
+      return result;
+    });
+    this.requestStore.recordTerminalActivity(requestId);
+    this.callbacks.broadcastHumanEvent("request.changed", requestId);
+    return json({ request_id: requestId, status });
   }
 
   private async consumeCredentialUse(

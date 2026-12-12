@@ -200,6 +200,8 @@ func runCLI(args []string, deps dependencies) error {
 		return runCatalog(remaining[1:], config, deps)
 	case "read":
 		return runRead(remaining[1:], config, deps)
+	case "system-auth":
+		return runSystemCheck(remaining[1:], config, deps)
 	case "secret":
 		return runSecret(remaining[1:], config, deps)
 	case "item":
@@ -267,7 +269,7 @@ func prepareRequesterInvocation(
 
 func requesterCommand(command string) bool {
 	switch command {
-	case "preflight", "enroll", "catalog", "read", "secret", "item", "ssh", "agent":
+	case "preflight", "enroll", "catalog", "read", "secret", "system-auth", "item", "ssh", "agent":
 		return true
 	default:
 		return false
@@ -298,6 +300,7 @@ Usage:
   may [--origin URL] preflight
   may [--origin URL] enroll [--name "MacBook"] [--new-identity]
   may [--origin URL] catalog search <query>
+  may [--origin URL] system-auth check
   may [--origin URL] read [--no-newline] op://Agent/<item>/<field>
   may [--origin URL] secret read --item <id> --field <id> [--expected-version n] [--raw]
   may [--origin URL] item create --spec <file|->
@@ -423,6 +426,8 @@ var commandHelp = map[string]string{
 	"read":                             "usage: may [global flags] read [--no-newline] op://Agent/<item>/<field>",
 	"secret":                           secretReadUsage,
 	"secret read":                      secretReadUsage,
+	"system-auth":                      systemCheckUsage,
+	"system-auth check":                systemCheckUsage,
 	"ssh":                              sshPublicKeyExportUsage,
 	"ssh public-key":                   sshPublicKeyExportUsage,
 	"ssh public-key export":            sshPublicKeyExportUsage,

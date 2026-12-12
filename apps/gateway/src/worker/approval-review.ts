@@ -312,7 +312,9 @@ export class ApprovalReview {
       }
       if (status === "rejected") this.requestStore.clearPendingPayload(requestId);
       if (status === "approved") {
-        recordApprovedApplicationIdentity(this.sql, row, now);
+        if (row.action !== "system.auth.check") {
+          recordApprovedApplicationIdentity(this.sql, row, now);
+        }
         if (row.action === "credential.use" && !authorizationDuration) {
           this.sql.exec(
             `UPDATE request_secret_fields SET secret_grant_id = NULL
@@ -474,6 +476,9 @@ export class ApprovalReview {
     value: unknown,
   ): SshAuthorizationDuration | undefined {
     if (value === undefined) return undefined;
+    if (row.action === "system.auth.check") {
+      throw new GatewayHttpError("authorization_unavailable", 409);
+    }
     if (
       value !== "until-lock" &&
       value !== "until-agent-quits" &&

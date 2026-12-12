@@ -30,6 +30,21 @@ These are stable command families, not a replacement for command-specific
 help. Do not translate an arbitrary `op` command into a presumed `may`
 equivalent.
 
+## One-time Mac check
+
+If the installed `may system-auth check --help` lists the diagnostic and the
+Gateway supports it, use `may system-auth check` to investigate a Mac approval
+round trip. It requires an unlocked Mac, a verified calling application
+and a fresh Passkey decision. Match the device, application and eight-character
+code with the request before approving. The code identifies the check and
+cannot authorize it.
+
+Report the final result from the CLI or Activity. Approval alone leaves the
+check incomplete. If the result is unknown, do not retry automatically.
+A verified challenge gives no application access, macOS login or administrator
+rights. The check accepts no credential, Vault item or command. Do not add
+a Mac password to run it.
+
 ## Configured shell plugins
 
 Use enabled bare commands normally. For binding, PATH coverage, or plugin-specific
