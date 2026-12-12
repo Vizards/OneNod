@@ -185,12 +185,20 @@ func runSystemAuthStatus(args []string, deps dependencies) error {
 	defer os.Remove(outPath)
 
 	cmd := exec.Command("/usr/bin/open", "-n", "-W", "--stdout", outPath, "-a", appPath, "--args", "status")
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("inspect OneNodSystemAuth.app: %w", err)
-	}
+	runErr := cmd.Run()
 	data, err := os.ReadFile(outPath)
 	if err != nil {
+		if runErr != nil {
+			return fmt.Errorf("inspect OneNodSystemAuth.app: %w", runErr)
+		}
 		return err
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || !json.Valid(trimmed) {
+		if runErr != nil {
+			return fmt.Errorf("inspect OneNodSystemAuth.app: %w", runErr)
+		}
+		return errors.New("OneNodSystemAuth.app status produced invalid output")
 	}
 	_, err = deps.stdout.Write(data)
 	return err

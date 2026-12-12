@@ -674,7 +674,7 @@ export class ApprovalRequestAdmission {
         if (metadata.version !== expectedVersion) {
           throw new GatewayHttpError("item_stale", 409);
         }
-        if (metadata.field_type !== "CONCEALED") {
+        if (metadata.field_type.toLowerCase() !== "concealed") {
           throw new GatewayHttpError("system_auth_field_invalid", 400);
         }
         vaultItemTitle = metadata.item_title;
