@@ -32,16 +32,27 @@ When the installed `may system-auth --help` supports `dialog` and `sudo` and
 the local `OneNodSystemAuth.app` helper is set up with a device-sealed item in
 the `Agent` Vault:
 
-- Use `may system-auth status` to inspect Accessibility permission, Secure
-  Enclave availability, and device key status.
-- Use `may system-auth seal` to seal a Mac login password in the native secure
-  dialog directly into the `Agent` Vault as device-bound ciphertext. Never pass
-  or log a Mac login password in shell arguments or Agent output.
+- Use `may system-auth status` to inspect Accessibility permission, console
+  login/lock state (`consoleLoggedIn` / `consoleUnlocked`), Secure Enclave
+  availability, and device key status.
+- Use `may system-auth seal [--title TITLE] [--item ITEM_ID] [--rotate-key]` to
+  seal a Mac login password in the native secure dialog directly into the
+  `Agent` Vault as device-bound ciphertext (pass `--item` and `--rotate-key` to
+  rotate to a fresh `AfterFirstUnlockThisDeviceOnly` SE key and patch an
+  existing Vault item in place). Never pass or log a Mac login password in
+  shell arguments or Agent output.
 - Use `may system-auth dialog` to approve and complete an active macOS
   `LocalAuthentication` dialog (such as `authcenter-platform`) with a single
-  interactive Passkey approval on the approver device.
+  interactive Passkey approval on the approver device. Fails fast before
+  pushing to the approver device if the Mac screen is locked.
 - Use `may system-auth sudo -- <command...>` to run `sudo -A` with the exact
-  command shown on the approval card.
+  command shown on the approval card and clear the `sudo` timestamp (`sudo -K`)
+  on exit. Allowed on a logged-in console session even while the screen is
+  locked (requires an `AfterFirstUnlockThisDeviceOnly` device SE key); fails
+  fast before phone push if no active console session is logged in.
+- Both `dialog` and `sudo` automatically match the current Mac's `Agent` Vault
+  item by requester display name / hostname (no `--item` flag needed unless
+  disambiguating).
 - Use `may system-auth check` for the passwordless diagnostic round-trip check
   that exercises the approval channel without Vault access or privileges.
 
