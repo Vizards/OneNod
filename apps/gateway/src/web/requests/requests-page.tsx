@@ -1,7 +1,7 @@
 import { BeholderReviewLink } from "../components/beholder-diagnostic.js";
 import { startAuthentication } from "../utils/passkey";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type {
   ApplicationRecognition,
   RequestSummary,
@@ -56,12 +56,12 @@ export function RequestsPage() {
     queryFn: getRequesterEnrollments,
   });
   useSessionExpiryRecovery(requests.error ?? enrollments.error);
-  const refreshQueue = (): void => {
+  const refreshQueue = useCallback((): void => {
     void Promise.all([
       queryClient.invalidateQueries({ queryKey: ["requests"] }),
       queryClient.invalidateQueries({ queryKey: ["requester-enrollments"] }),
     ]);
-  };
+  }, [queryClient]);
   const serverTime = requests.data?.serverTime ?? enrollments.data?.serverTime;
   const now = useServerClock(serverTime, refreshQueue);
   const pendingRequests =
@@ -87,7 +87,7 @@ export function RequestsPage() {
     [enrollments.data?.enrollments, requests.data?.requests],
   );
   useExpiryRefresh(deadlines, now, refreshQueue);
-  useRequestDeepLinkFocus(requests.isSuccess);
+  useRequestDeepLinkFocus(requests.isSuccess, pendingRequests.length, refreshQueue);
 
   return (
     <section aria-labelledby="requests-title">
@@ -152,16 +152,47 @@ export function RequestsPage() {
   );
 }
 
-function useRequestDeepLinkFocus(ready: boolean): void {
+function useRequestDeepLinkFocus(
+  ready: boolean,
+  pendingCount: number,
+  onNotificationFocus: () => void,
+): void {
+  const [targetHash, setTargetHash] = useState(() =>
+    window.location.hash.startsWith("#request-") ? window.location.hash : "",
+  );
+
   useEffect(() => {
-    if (!ready || !window.location.hash.startsWith("#request-")) return;
+    if (!("serviceWorker" in navigator)) return;
+    const handleMessage = (event: MessageEvent): void => {
+      const data = event.data as { hash?: unknown; type?: unknown } | null;
+      if (!data || data.type !== "onenod:focus-request") return;
+      onNotificationFocus();
+      if (typeof data.hash === "string" && data.hash.startsWith("#request-")) {
+        window.history.replaceState(
+          null,
+          "",
+          `${window.location.pathname}${window.location.search}${data.hash}`,
+        );
+        setTargetHash(data.hash);
+      }
+    };
+    navigator.serviceWorker.addEventListener("message", handleMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener("message", handleMessage);
+    };
+  }, [onNotificationFocus]);
+
+  useEffect(() => {
+    if (!ready || !targetHash.startsWith("#request-")) return;
     const frame = window.requestAnimationFrame(() => {
-      const target = document.getElementById(window.location.hash.slice(1));
-      target?.scrollIntoView({ behavior: "smooth", block: "center" });
-      target?.focus({ preventScroll: true });
+      const target = document.getElementById(targetHash.slice(1));
+      if (!target) return;
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+      target.focus({ preventScroll: true });
+      setTargetHash("");
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [ready]);
+  }, [pendingCount, ready, targetHash]);
 }
 
 function RequesterEnrollmentCard({
