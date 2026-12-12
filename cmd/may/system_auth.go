@@ -211,11 +211,13 @@ func runSystemAuthSeal(args []string, config cliConfig, deps dependencies) error
 	flags := flag.NewFlagSet("system-auth seal", flag.ContinueOnError)
 	flags.SetOutput(deps.stderr)
 	title := flags.String("title", "", "1Password Agent Vault item title")
+	itemID := flags.String("item", "", "Existing 1Password Agent Vault item ID to patch in place")
+	rotateKey := flags.Bool("rotate-key", false, "Generate a fresh Secure Enclave key and replace the Keychain entry after saving")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 {
-		return errors.New("usage: may system-auth seal [--title TITLE]")
+		return errors.New("usage: may system-auth seal [--title TITLE] [--item ITEM_ID] [--rotate-key]")
 	}
 	appPath, err := systemAuthAppPath()
 	if err != nil {
@@ -249,13 +251,20 @@ func runSystemAuthSeal(args []string, config cliConfig, deps dependencies) error
 	_ = tmpOut.Close()
 	defer os.Remove(outPath)
 
-	cmd := exec.Command(
-		"/usr/bin/open", "-n", "-W", "--stdout", outPath, "-a", appPath,
+	openArgs := []string{
+		"-n", "-W", "--stdout", outPath, "-a", appPath,
 		"--args", "seal-gui",
 		"--title", itemTitle,
 		"--device-id", credential.DeviceID,
 		"--may-bin", mayBin,
-	)
+	}
+	if trimmedItem := strings.TrimSpace(*itemID); trimmedItem != "" {
+		openArgs = append(openArgs, "--item", trimmedItem)
+	}
+	if *rotateKey {
+		openArgs = append(openArgs, "--rotate-key")
+	}
+	cmd := exec.Command("/usr/bin/open", openArgs...)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("seal system password: %w", err)
 	}

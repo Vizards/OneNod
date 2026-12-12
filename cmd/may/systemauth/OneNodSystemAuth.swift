@@ -168,7 +168,7 @@ func saveSEKeyBlob(_ blob: Data) throws {
         kSecAttrService as String: kKeychainService,
         kSecAttrAccount as String: kKeychainAccount,
         kSecAttrLabel as String: "OneNod System Auth Device SE Key",
-        kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         kSecValueData as String: blob,
     ]
     if let access = accessRef {
@@ -180,6 +180,37 @@ func saveSEKeyBlob(_ blob: Data) throws {
     }
 }
 
+func deleteSEKeyBlob() throws {
+    let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: kKeychainService,
+        kSecAttrAccount as String: kKeychainAccount,
+    ]
+    let status = SecItemDelete(query as CFDictionary)
+    guard status == errSecSuccess || status == errSecItemNotFound else {
+        throw KeyError.keychainError("delete", status)
+    }
+}
+
+func replaceSEKeyBlob(_ blob: Data) throws {
+    try deleteSEKeyBlob()
+    try saveSEKeyBlob(blob)
+}
+
+func createDeviceSEKey() throws -> SecureEnclave.P256.KeyAgreement.PrivateKey {
+    guard SecureEnclave.isAvailable else { throw KeyError.seUnavailable }
+    var err: Unmanaged<CFError>?
+    guard let ac = SecAccessControlCreateWithFlags(
+        nil,
+        kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        [],
+        &err
+    ) else {
+        throw KeyError.cryptoError("SecAccessControlCreateWithFlags failed")
+    }
+    return try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: ac)
+}
+
 func initOrLoadSEKey(createIfMissing: Bool) throws -> SecureEnclave.P256.KeyAgreement.PrivateKey {
     guard SecureEnclave.isAvailable else { throw KeyError.seUnavailable }
     do {
@@ -187,16 +218,7 @@ func initOrLoadSEKey(createIfMissing: Bool) throws -> SecureEnclave.P256.KeyAgre
         return try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: blob)
     } catch KeyError.notFound {
         guard createIfMissing else { throw KeyError.notFound }
-        var err: Unmanaged<CFError>?
-        guard let ac = SecAccessControlCreateWithFlags(
-            nil,
-            kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            [],
-            &err
-        ) else {
-            throw KeyError.cryptoError("SecAccessControlCreateWithFlags failed")
-        }
-        let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: ac)
+        let key = try createDeviceSEKey()
         do {
             try saveSEKeyBlob(key.dataRepresentation)
             return key
@@ -630,53 +652,75 @@ func sendSocketJSON(_ fd: Int32, _ dict: [String: Any]) {
 
 // MARK: - GUI Seal Window
 
-func saveSealedEnvelopeToOneNod(mayBin: String, title: String, env: SealedEnvelope) throws -> String {
+func saveSealedEnvelopeToOneNod(
+    mayBin: String,
+    title: String,
+    existingItemID: String?,
+    env: SealedEnvelope
+) throws -> String {
     let enc = JSONEncoder()
     enc.outputFormatting = [.sortedKeys]
     let envJSON = try enc.encode(env)
     let envB64 = envJSON.base64EncodedString()
 
-    let spec: [String: Any] = [
-        "category": "SecureNote",
-        "title": title,
-        "fields": [
-            [
-                "field_id": "sealed_envelope",
-                "field_type": "Concealed",
-                "label": "Sealed Envelope",
-                "value": envB64
-            ],
-            [
-                "field_id": "device_id",
-                "field_type": "Text",
-                "label": "Requester Device ID",
-                "value": env.deviceID
-            ],
-            [
-                "field_id": "host_uuid",
-                "field_type": "Text",
-                "label": "Host UUID",
-                "value": env.hostUUID
-            ],
-            [
-                "field_id": "key_fingerprint",
-                "field_type": "Text",
-                "label": "Key Fingerprint",
-                "value": env.keyFingerprint
-            ],
-            [
-                "field_id": "format_version",
-                "field_type": "Text",
-                "label": "Format Version",
-                "value": env.version
+    let specData: Data
+    let mayArgs: [String]
+    if let itemID = existingItemID, !itemID.isEmpty {
+        let patchSpec: [String: Any] = [
+            "operations": [
+                ["op": "replace", "field_id": "sealed_envelope", "value": envB64],
+                ["op": "replace", "field_id": "device_id", "value": env.deviceID],
+                ["op": "replace", "field_id": "host_uuid", "value": env.hostUUID],
+                ["op": "replace", "field_id": "key_fingerprint", "value": env.keyFingerprint],
+                ["op": "replace", "field_id": "format_version", "value": env.version],
             ]
         ]
-    ]
-    let specData = try JSONSerialization.data(withJSONObject: spec, options: [])
+        specData = try JSONSerialization.data(withJSONObject: patchSpec, options: [])
+        mayArgs = ["item", "patch", "--item", itemID, "--spec", "-"]
+    } else {
+        let spec: [String: Any] = [
+            "category": "SecureNote",
+            "title": title,
+            "fields": [
+                [
+                    "field_id": "sealed_envelope",
+                    "field_type": "Concealed",
+                    "label": "Sealed Envelope",
+                    "value": envB64
+                ],
+                [
+                    "field_id": "device_id",
+                    "field_type": "Text",
+                    "label": "Requester Device ID",
+                    "value": env.deviceID
+                ],
+                [
+                    "field_id": "host_uuid",
+                    "field_type": "Text",
+                    "label": "Host UUID",
+                    "value": env.hostUUID
+                ],
+                [
+                    "field_id": "key_fingerprint",
+                    "field_type": "Text",
+                    "label": "Key Fingerprint",
+                    "value": env.keyFingerprint
+                ],
+                [
+                    "field_id": "format_version",
+                    "field_type": "Text",
+                    "label": "Format Version",
+                    "value": env.version
+                ]
+            ]
+        ]
+        specData = try JSONSerialization.data(withJSONObject: spec, options: [])
+        mayArgs = ["item", "create", "--spec", "-"]
+    }
 
     let p = Process()
     p.executableURL = URL(fileURLWithPath: mayBin)
-    p.arguments = ["item", "create", "--spec", "-"]
+    p.arguments = mayArgs
     let inPipe = Pipe()
     let outPipe = Pipe()
     let errPipe = Pipe()
@@ -691,7 +735,8 @@ func saveSealedEnvelopeToOneNod(mayBin: String, title: String, env: SealedEnvelo
     let outStr = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
     let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
     guard p.terminationStatus == 0 else {
-        throw KeyError.cryptoError("may item create failed (exit \(p.terminationStatus)): \(errStr.trimmingCharacters(in: .whitespacesAndNewlines))")
+        let opName = (existingItemID?.isEmpty == false) ? "may item patch" : "may item create"
+        throw KeyError.cryptoError("\(opName) failed (exit \(p.terminationStatus)): \(errStr.trimmingCharacters(in: .whitespacesAndNewlines))")
     }
     return outStr.trimmingCharacters(in: .whitespacesAndNewlines)
 }
@@ -700,18 +745,29 @@ final class SealWindowController: NSObject, NSApplicationDelegate, NSWindowDeleg
     let titleText: String
     let deviceID: String
     let mayBin: String
+    let existingItemID: String?
     let publicKey: P256.KeyAgreement.PublicKey
+    let pendingRotatedKeyBlob: Data?
     var window: NSWindow!
     var field: NSSecureTextField!
     var statusLabel: NSTextField!
     var okBtn: NSButton!
     var exitCode: Int32 = 1
 
-    init(titleText: String, deviceID: String, mayBin: String, publicKey: P256.KeyAgreement.PublicKey) {
+    init(
+        titleText: String,
+        deviceID: String,
+        mayBin: String,
+        existingItemID: String?,
+        publicKey: P256.KeyAgreement.PublicKey,
+        pendingRotatedKeyBlob: Data?
+    ) {
         self.titleText = titleText
         self.deviceID = deviceID
         self.mayBin = mayBin
+        self.existingItemID = existingItemID
         self.publicKey = publicKey
+        self.pendingRotatedKeyBlob = pendingRotatedKeyBlob
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -786,23 +842,41 @@ final class SealWindowController: NSObject, NSApplicationDelegate, NSWindowDeleg
             zeroData(&raw)
             okBtn.isEnabled = false
             field.isEnabled = false
-            statusLabel.stringValue = "Encrypted locally! Approve item creation on your phone..."
+            statusLabel.stringValue = (existingItemID?.isEmpty == false)
+                ? "Encrypted locally! Approve item update on your phone..."
+                : "Encrypted locally! Approve item creation on your phone..."
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
                     let mayOut = try saveSealedEnvelopeToOneNod(
                         mayBin: self.mayBin,
                         title: self.titleText,
+                        existingItemID: self.existingItemID,
                         env: env
                     )
+                    if let rotatedBlob = self.pendingRotatedKeyBlob {
+                        try replaceSEKeyBlob(rotatedBlob)
+                    }
                     DispatchQueue.main.async {
-                        emitJSON([
-                            "status": "sealed",
-                            "title": self.titleText,
-                            "deviceID": env.deviceID,
-                            "hostUUID": env.hostUUID,
-                            "keyFingerprint": env.keyFingerprint,
-                            "mayOutput": mayOut
-                        ])
+                        struct SealResult: Encodable {
+                            let status: String
+                            let title: String
+                            let itemID: String
+                            let rotatedKey: Bool
+                            let deviceID: String
+                            let hostUUID: String
+                            let keyFingerprint: String
+                            let mayOutput: String
+                        }
+                        emitJSON(SealResult(
+                            status: "sealed",
+                            title: self.titleText,
+                            itemID: self.existingItemID ?? "",
+                            rotatedKey: self.pendingRotatedKeyBlob != nil,
+                            deviceID: env.deviceID,
+                            hostUUID: env.hostUUID,
+                            keyFingerprint: env.keyFingerprint,
+                            mayOutput: mayOut
+                        ))
                         self.exitCode = 0
                         NSApp.terminate(nil)
                     }
@@ -873,12 +947,19 @@ func cmdRequestAX() {
     emitJSON(["axTrusted": trusted])
 }
 
-func cmdInitKey() {
+func cmdInitKey(args: [String]) {
+    let rotate = args.contains("--rotate-key")
     do {
-        let key = try initOrLoadSEKey(createIfMissing: true)
+        let key: SecureEnclave.P256.KeyAgreement.PrivateKey
+        if rotate {
+            key = try createDeviceSEKey()
+            try replaceSEKeyBlob(key.dataRepresentation)
+        } else {
+            key = try initOrLoadSEKey(createIfMissing: true)
+        }
         let pub = key.publicKey.x963Representation
         emitJSON([
-            "status": "ready",
+            "status": rotate ? "rotated" : "ready",
             "hostUUID": hardwareUUID(),
             "keyFingerprint": sha256Hex(pub),
             "publicKeyX963B64": pub.base64EncodedString()
@@ -893,12 +974,16 @@ func cmdSealGUI(args: [String]) {
     var titleText = "OneNod System Auth — \(Host.current().localizedName ?? "Mac")"
     var deviceID = ""
     var mayBin = kDefaultMayPath
+    var existingItemID: String? = nil
+    var rotateKey = false
     var i = 0
     while i < args.count {
         switch args[i] {
         case "--title": if i + 1 < args.count { titleText = args[i + 1]; i += 2 } else { i += 1 }
         case "--device-id": if i + 1 < args.count { deviceID = args[i + 1]; i += 2 } else { i += 1 }
         case "--may-bin": if i + 1 < args.count { mayBin = args[i + 1]; i += 2 } else { i += 1 }
+        case "--item": if i + 1 < args.count { existingItemID = args[i + 1]; i += 2 } else { i += 1 }
+        case "--rotate-key": rotateKey = true; i += 1
         default: i += 1
         }
     }
@@ -907,13 +992,24 @@ func cmdSealGUI(args: [String]) {
         exit(2)
     }
     do {
-        let key = try initOrLoadSEKey(createIfMissing: true)
+        let key: SecureEnclave.P256.KeyAgreement.PrivateKey
+        let pendingBlob: Data?
+        if rotateKey {
+            // Defer replacing the Keychain entry until the new ciphertext is persisted to 1Password.
+            key = try createDeviceSEKey()
+            pendingBlob = key.dataRepresentation
+        } else {
+            key = try initOrLoadSEKey(createIfMissing: true)
+            pendingBlob = nil
+        }
         let app = NSApplication.shared
         let delegate = SealWindowController(
             titleText: titleText,
             deviceID: deviceID,
             mayBin: mayBin,
-            publicKey: key.publicKey
+            existingItemID: existingItemID,
+            publicKey: key.publicKey,
+            pendingRotatedKeyBlob: pendingBlob
         )
         app.delegate = delegate
         app.run()
@@ -1236,7 +1332,7 @@ case "status":
 case "request-ax":
     cmdRequestAX()
 case "init-key":
-    cmdInitKey()
+    cmdInitKey(args: rest)
 case "seal-gui":
     cmdSealGUI(args: rest)
 case "dialog-session":

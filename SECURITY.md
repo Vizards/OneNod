@@ -99,9 +99,12 @@ without exposing the Mac login password to Agents, the Gateway, or the
 Executor:
 
 - Each enrolled Mac holds its own non-exportable Secure Enclave P-256 key
-  (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`), persisted as an opaque
+  (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`), persisted as an opaque
   hardware key token in the login Keychain with an ACL restricted strictly to
-  the signed `OneNodSystemAuth.app` helper.
+  the signed `OneNodSystemAuth.app` helper. Keys remain unusable before the
+  first login after boot, while allowing Passkey-approved `macos.sudo` to unseal
+  on a logged-in locked console session (`macos.dialog` continues to fail fast
+  whenever the screen is locked).
 - The 1Password `Agent` Vault stores only the device-sealed ciphertext envelope
   (`onenod-system-auth-v1`) authenticated against the requester device ID,
   hardware UUID, local UID/username, and key fingerprint. Other Macs, Agents,
