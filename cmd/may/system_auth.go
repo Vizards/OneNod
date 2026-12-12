@@ -229,7 +229,13 @@ func runSystemAuthSeal(args []string, config cliConfig, deps dependencies) error
 	}
 	trimmedTitle := strings.TrimSpace(*title)
 	trimmedItem := strings.TrimSpace(*itemID)
-	if err := validateSystemAuthSealFlags(trimmedTitle, trimmedItem); err != nil {
+	itemFlagSet := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "item" {
+			itemFlagSet = true
+		}
+	})
+	if err := validateSystemAuthSealFlags(trimmedTitle, trimmedItem, itemFlagSet); err != nil {
 		return err
 	}
 	appPath, err := systemAuthAppPath()
@@ -296,7 +302,10 @@ func runSystemAuthSeal(args []string, config cliConfig, deps dependencies) error
 	return err
 }
 
-func validateSystemAuthSealFlags(title, itemID string) error {
+func validateSystemAuthSealFlags(title, itemID string, itemFlagSet bool) error {
+	if itemFlagSet && itemID == "" {
+		return errors.New("--item requires a non-empty item ID")
+	}
 	if title != "" && itemID != "" {
 		return errors.New("--title can only be used when creating a new item (cannot be combined with --item)")
 	}

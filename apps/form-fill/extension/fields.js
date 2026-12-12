@@ -124,18 +124,21 @@
         120
       );
     }
+    const svgTitleEl = typeof el.querySelector === "function" ? el.querySelector("svg title") : null;
+    const svgTitle = svgTitleEl && !filledNodes.has(svgTitleEl) ? svgTitleEl.textContent || "" : "";
     return cleanText(
-      extractSafeText(el, 120) || el.getAttribute("aria-label") || el.title || el.value || "",
+      extractSafeText(el, 120) || el.getAttribute("aria-label") || el.title || svgTitle || el.value || "",
       120
     );
   }
 
   function isSkippedSummaryElement(el) {
-    if (!(el instanceof HTMLElement)) return true;
+    if (!(el instanceof Element)) return true;
     if (filledNodes.has(el)) return true;
-    const tag = el.tagName;
+    const tag = (el.tagName || "").toUpperCase();
     if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" ||
-        tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+        tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" ||
+        tag === "DEFS" || tag === "DESC" || tag === "TITLE") {
       return true;
     }
     if (el.isContentEditable) return true;
@@ -374,9 +377,16 @@
           const name = cleanText(elementLabel(inputEls[i]) || inputSelectors[i], 40);
           summaryParts.push(`${name}=${cleanText(inputValues[i], 48)}`);
         }
+        function checkboxSnapshot(el, selector) {
+          return {
+            label: cleanText(elementLabel(el) || selector, 48),
+            name: el.name || "",
+            value: el.value || "",
+          };
+        }
+        const checkboxSnapshots = checkboxes.map((el, i) => checkboxSnapshot(el, checkboxSelectors[i]));
         for (let i = 0; i < checkboxes.length; i++) {
-          const name = cleanText(elementLabel(checkboxes[i]) || checkboxSelectors[i], 48);
-          summaryParts.push(`check: ${name}`);
+          summaryParts.push(`check: ${checkboxSnapshots[i].label}`);
         }
         const joinedSummary = summaryParts.join("; ");
         if ([...joinedSummary].length > 240) {
@@ -395,6 +405,7 @@
           hasPrefill,
           checkboxes,
           checkboxSelectors,
+          checkboxSnapshots,
           inputs: inputEls,
           inputSelectors,
           inputValues,
@@ -416,6 +427,16 @@
         if (!deadlineMs || Date.now() > deadlineMs) {
           return respond({status:"approval_expired"});
         }
+        function checkboxUnchanged(el, i) {
+          const expected = job.checkboxSnapshots[i];
+          return (
+            canCheckbox(el) &&
+            el === find(job.checkboxSelectors[i]) &&
+            cleanText(elementLabel(el) || job.checkboxSelectors[i], 48) === expected.label &&
+            (el.name || "") === expected.name &&
+            (el.value || "") === expected.value
+          );
+        }
         const currentLabel = job ? (elementLabel(job.button) || job.button.tagName.toLowerCase()) : "";
         const currentTitle = cleanText(document.title || "", 200) || location.host || "Browser page";
         const currentSummary = extractPageSummary();
@@ -424,13 +445,13 @@
             currentLabel !== job.actionLabel ||
             currentTitle !== job.pageTitle ||
             currentSummary !== job.pageSummary ||
-            !job.checkboxes.every((el, i) => canCheckbox(el) && el === find(job.checkboxSelectors[i])) ||
+            !job.checkboxes.every((el, i) => checkboxUnchanged(el, i)) ||
             !job.inputs.every((el, i) => canFillNonSecret(el) && el === find(job.inputSelectors[i])))
           return respond({status:"target_changed"});
 
         for (const [i, el] of job.checkboxes.entries()) {
           if (Date.now() > deadlineMs) return respond({status:"approval_expired"});
-          if (location.href !== job.url || !canCheckbox(el) || el !== find(job.checkboxSelectors[i]))
+          if (location.href !== job.url || !checkboxUnchanged(el, i))
             return respond({status:"target_changed_during_action"});
           if (!el.checked) el.click();
         }
@@ -448,7 +469,7 @@
               finalLabel !== job.actionLabel) {
             return respond({status:"action_unavailable"});
           }
-          if (!job.checkboxes.every((el, i) => canCheckbox(el) && el === find(job.checkboxSelectors[i]) && el.checked) ||
+          if (!job.checkboxes.every((el, i) => checkboxUnchanged(el, i) && el.checked) ||
               !job.inputs.every((el, i) => canFillNonSecret(el) && el === find(job.inputSelectors[i]) && readInputValue(el) === job.inputValues[i])) {
             return respond({status:"target_changed_during_action"});
           }

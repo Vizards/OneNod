@@ -106,13 +106,16 @@ func TestSystemAuthUsageListsSealFlagsAndOmitsAskpass(t *testing.T) {
 }
 
 func TestValidateSystemAuthSealFlags(t *testing.T) {
-	if err := validateSystemAuthSealFlags("Studio", ""); err != nil {
+	if err := validateSystemAuthSealFlags("Studio", "", false); err != nil {
 		t.Fatalf("unexpected error for create with --title: %v", err)
 	}
-	if err := validateSystemAuthSealFlags("", "item-123"); err != nil {
+	if err := validateSystemAuthSealFlags("", "item-123", true); err != nil {
 		t.Fatalf("unexpected error for update with --item: %v", err)
 	}
-	if err := validateSystemAuthSealFlags("Office", "item-123"); err == nil {
+	if err := validateSystemAuthSealFlags("Office", "item-123", true); err == nil {
 		t.Fatal("expected error when combining --title with --item")
+	}
+	if err := validateSystemAuthSealFlags("", "", true); err == nil {
+		t.Fatal("expected error when --item is explicitly passed with an empty value")
 	}
 }

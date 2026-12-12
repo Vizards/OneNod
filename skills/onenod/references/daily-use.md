@@ -35,7 +35,7 @@ the `Agent` Vault:
 - Use `may system-auth status` to inspect Accessibility permission, console
   login/lock state (`consoleLoggedIn` / `consoleUnlocked`), Secure Enclave
   availability, and device key status.
-- Use `may system-auth seal [--title TITLE] [--item ITEM_ID] [--rotate-key]` to
+- Use `may system-auth seal [--title TITLE | --item ITEM_ID] [--rotate-key]` to
   seal a Mac login password in the native secure dialog directly into the
   `Agent` Vault as device-bound ciphertext (pass `--item` and `--rotate-key` to
   rotate to a fresh `AfterFirstUnlockThisDeviceOnly` SE key and patch an
