@@ -309,3 +309,38 @@ export function systemAuthMetadataFacts(
   }
   return facts;
 }
+
+export function isValidSealedSystemAuthEnvelope(
+  raw: string,
+  expectedDeviceId: string,
+): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || !expectedDeviceId) return false;
+  const candidates: string[] = [trimmed];
+  // OneNodSystemAuth stores SealedEnvelope JSON base64-encoded in 1Password.
+  try {
+    const binary = atob(trimmed);
+    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+    candidates.push(new TextDecoder().decode(bytes));
+  } catch {
+    // Not base64; still check raw JSON.
+  }
+  for (const text of candidates) {
+    try {
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      if (
+        parsed !== null &&
+        typeof parsed === "object" &&
+        parsed.version === "onenod-system-auth-v1" &&
+        parsed.deviceID === expectedDeviceId &&
+        typeof parsed.combinedCiphertextB64 === "string" &&
+        parsed.combinedCiphertextB64.length > 0
+      ) {
+        return true;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return false;
+}

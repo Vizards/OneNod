@@ -276,6 +276,7 @@ func resolveSystemAuthVaultItem(
 	explicitItemID string,
 	explicitFieldID string,
 	deviceID string,
+	displayName string,
 ) (catalogItemResult, string, error) {
 	fieldID := strings.TrimSpace(explicitFieldID)
 	if fieldID == "" {
@@ -311,14 +312,23 @@ func resolveSystemAuthVaultItem(
 	if len(candidates) == 1 {
 		return candidates[0], fieldID, nil
 	}
-	// Prefer a title mentioning the current Mac hostname or requester display name
+	// Prefer a title mentioning the current Mac requester display name, hostname, or device ID.
 	host, _ := os.Hostname()
-	hostLower := strings.ToLower(strings.TrimSuffix(host, ".local"))
+	normalize := func(s string) string {
+		s = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), ".local"))
+		s = strings.ReplaceAll(s, "-", " ")
+		s = strings.ReplaceAll(s, "_", " ")
+		return strings.Join(strings.Fields(s), " ")
+	}
+	hostNorm := normalize(host)
+	displayNorm := normalize(displayName)
+	deviceNorm := strings.ToLower(strings.TrimSpace(deviceID))
 	var matched []catalogItemResult
 	for _, item := range candidates {
-		t := strings.ToLower(item.Title)
-		if (hostLower != "" && strings.Contains(t, hostLower)) ||
-			(deviceID != "" && strings.Contains(t, strings.ToLower(deviceID))) {
+		titleNorm := normalize(item.Title)
+		if (displayNorm != "" && strings.Contains(titleNorm, displayNorm)) ||
+			(hostNorm != "" && strings.Contains(titleNorm, hostNorm)) ||
+			(deviceNorm != "" && strings.Contains(strings.ToLower(item.Title), deviceNorm)) {
 			matched = append(matched, item)
 		}
 	}
@@ -378,7 +388,7 @@ func runSystemAuthDialog(args []string, config cliConfig, deps dependencies) err
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	vaultItem, fieldID, err := resolveSystemAuthVaultItem(ctx, client, *itemIDFlag, *fieldIDFlag, credential.DeviceID)
+	vaultItem, fieldID, err := resolveSystemAuthVaultItem(ctx, client, *itemIDFlag, *fieldIDFlag, credential.DeviceID, credential.DisplayName)
 	if err != nil {
 		return err
 	}
@@ -676,7 +686,7 @@ func runSystemAuthSudo(args []string, config cliConfig, deps dependencies) error
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	vaultItem, fieldID, err := resolveSystemAuthVaultItem(ctx, client, *itemIDFlag, *fieldIDFlag, credential.DeviceID)
+	vaultItem, fieldID, err := resolveSystemAuthVaultItem(ctx, client, *itemIDFlag, *fieldIDFlag, credential.DeviceID, credential.DisplayName)
 	if err != nil {
 		return err
 	}
@@ -900,7 +910,7 @@ func runSystemAuthSudoAskpass(args []string, config cliConfig, deps dependencies
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	vaultItem, fieldID, err := resolveSystemAuthVaultItem(ctx, client, *itemIDFlag, *fieldIDFlag, credential.DeviceID)
+	vaultItem, fieldID, err := resolveSystemAuthVaultItem(ctx, client, *itemIDFlag, *fieldIDFlag, credential.DeviceID, credential.DisplayName)
 	if err != nil {
 		return err
 	}

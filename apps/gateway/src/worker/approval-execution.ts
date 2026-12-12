@@ -27,6 +27,7 @@ import { HumanAccess } from "./human-access.js";
 import { requestPollingAuthorizationAccepted } from "./legacy-consume-bridge.js";
 import { decryptPendingPayload } from "./pending-payload.js";
 import type { RequesterIdentity } from "./requester-auth.js";
+import { isValidSealedSystemAuthEnvelope } from "./system-auth.js";
 
 declare const RECONCILIATION_IMMEDIATE_ENABLED: boolean;
 const MAX_AUTOMATIC_RECONCILIATION_ATTEMPTS = 3;
@@ -297,20 +298,7 @@ export class ApprovalExecution {
     }
 
     // Ensure the released Vault value is a sealed system-auth envelope bound to this requester.
-    let validEnvelope = false;
-    try {
-      const parsed = JSON.parse(result.value) as Record<string, unknown>;
-      validEnvelope =
-        parsed !== null &&
-        typeof parsed === "object" &&
-        parsed.version === "onenod-system-auth-v1" &&
-        parsed.deviceID === requester.deviceId &&
-        typeof parsed.combinedCiphertextB64 === "string" &&
-        parsed.combinedCiphertextB64.length > 0;
-    } catch {
-      validEnvelope = false;
-    }
-    if (!validEnvelope) {
+    if (!isValidSealedSystemAuthEnvelope(result.value, requester.deviceId)) {
       this.sql.exec(
         `UPDATE requests SET status = 'error', error_code = 'system_auth_envelope_invalid', authorized_until = NULL
          WHERE id = ? AND status = 'executing'`,

@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   encodeSystemAuthOperationSummary,
+  isValidSealedSystemAuthEnvelope,
   parseSystemAuthOperationSummary,
   parseSystemAuthTarget,
   systemAuthFieldLabel,
@@ -196,4 +197,23 @@ test("parseSystemAuthTarget validates generic browser.action OAuth/consent targe
       error.code === "system_auth_target_invalid" &&
       error.status === 400,
   );
+});
+
+test("isValidSealedSystemAuthEnvelope accepts base64-encoded and raw sealed envelopes bound to requester", () => {
+  const envelopeJson = JSON.stringify({
+    combinedCiphertextB64: "YWJjZGVm",
+    createdAt: "2026-12-12T00:00:00Z",
+    deviceID: "device-mac-mini",
+    ephemeralPublicKeyB64: "MTIzNDU2",
+    hostUUID: "host-1",
+    keyFingerprint: "fp-1",
+    uid: 501,
+    username: "Vizards",
+    version: "onenod-system-auth-v1",
+  });
+  const base64Envelope = Buffer.from(envelopeJson, "utf8").toString("base64");
+  assert.equal(isValidSealedSystemAuthEnvelope(base64Envelope, "device-mac-mini"), true);
+  assert.equal(isValidSealedSystemAuthEnvelope(envelopeJson, "device-mac-mini"), true);
+  assert.equal(isValidSealedSystemAuthEnvelope(base64Envelope, "device-macbook"), false);
+  assert.equal(isValidSealedSystemAuthEnvelope("plain-password", "device-mac-mini"), false);
 });
