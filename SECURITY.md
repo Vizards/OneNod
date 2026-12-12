@@ -113,10 +113,13 @@ Executor:
   matching local receipt within the 30-second execution window; missing
   receipts, Gateway lock, or requester revocation leave the outcome
   `unknown` without automatic retry.
-- `OneNodSystemAuth.app` re-verifies console session unlock state and exact
-  AX dialog/process liveness immediately before decrypting in memory, writes
-  directly to the `AXSecureTextField` (never the clipboard) or `sudo` Askpass
-  pipe, and zeroes memory immediately.
+- `OneNodSystemAuth.app` re-verifies active local console session state (and
+  unlocked screen + exact Apple-signed AX dialog liveness for `macos.dialog`,
+  or `/usr/bin/sudo` ancestor + pipe + logged-in console session for
+  `macos.sudo`, which permits unattended locked-screen execution after fresh
+  Passkey approval) immediately before decrypting in memory, writes directly to
+  the `AXSecureTextField` (never the clipboard) or `sudo` Askpass pipe, and
+  zeroes memory immediately.
 - OneNod-approved browser confirmations (`browser.action`, invoked via
   `form-fill click` and `may system-auth browser-approve`) reuse the same
   interactive Passkey approval and receipt lifecycle without accessing the

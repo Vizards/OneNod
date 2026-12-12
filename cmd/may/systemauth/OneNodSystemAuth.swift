@@ -59,27 +59,32 @@ func hardwareUUID() -> String {
     return prop
 }
 
-func isUnlockedConsoleSession() -> (ok: Bool, detail: String) {
+func checkConsoleSession(allowLockedScreen: Bool) -> (ok: Bool, detail: String, locked: Bool) {
     guard getuid() != 0 else {
-        return (false, "running as root is disallowed")
+        return (false, "running as root is disallowed", false)
     }
     guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else {
-        return (false, "CGSessionCopyCurrentDictionary unavailable")
+        return (false, "CGSessionCopyCurrentDictionary unavailable", false)
     }
     let uid = info[kCGSessionUserIDKey as String] as? UInt32
     let loginDone = info[kCGSessionLoginDoneKey as String] as? Bool ?? false
     let onConsole = info[kCGSessionOnConsoleKey as String] as? Bool ?? false
     let locked = info["CGSSessionScreenIsLocked"] as? Bool ?? false
     if uid != getuid() {
-        return (false, "console uid mismatch (\(String(describing: uid)) != \(getuid()))")
+        return (false, "console uid mismatch (\(String(describing: uid)) != \(getuid()))", locked)
     }
     if !loginDone || !onConsole {
-        return (false, "not active console session")
+        return (false, "not active console session", locked)
     }
-    if locked {
-        return (false, "screen is locked")
+    if locked && !allowLockedScreen {
+        return (false, "screen is locked", true)
     }
-    return (true, "unlocked console session uid=\(getuid())")
+    return (true, locked ? "logged-in console session (screen locked) uid=\(getuid())" : "unlocked console session uid=\(getuid())", locked)
+}
+
+func isUnlockedConsoleSession() -> (ok: Bool, detail: String) {
+    let s = checkConsoleSession(allowLockedScreen: false)
+    return (s.ok, s.detail)
 }
 
 func sha256Hex(_ data: Data) -> String {
@@ -264,9 +269,10 @@ func decodeEnvelopeString(_ raw: String) throws -> SealedEnvelope {
 func unsealToData(
     _ env: SealedEnvelope,
     expectedDeviceID: String,
-    using privateKey: SecureEnclave.P256.KeyAgreement.PrivateKey
+    using privateKey: SecureEnclave.P256.KeyAgreement.PrivateKey,
+    allowLockedScreen: Bool = false
 ) throws -> Data {
-    let session = isUnlockedConsoleSession()
+    let session = checkConsoleSession(allowLockedScreen: allowLockedScreen)
     guard session.ok else {
         throw KeyError.cryptoError("Refusing to unseal: \(session.detail)")
     }
@@ -826,6 +832,7 @@ func cmdStatus() {
         let executablePath: String
         let axTrusted: Bool
         let secureEnclaveAvailable: Bool
+        let consoleLoggedIn: Bool
         let consoleUnlocked: Bool
         let consoleDetail: String
         let hostUUID: String
@@ -835,6 +842,7 @@ func cmdStatus() {
         let keyFingerprint: String?
         let selfCodeInfo: CallerInfo
     }
+    let loggedIn = checkConsoleSession(allowLockedScreen: true)
     let session = isUnlockedConsoleSession()
     var keyInit = false
     var fp: String? = nil
@@ -847,6 +855,7 @@ func cmdStatus() {
         executablePath: CommandLine.arguments[0],
         axTrusted: AXIsProcessTrusted(),
         secureEnclaveAvailable: SecureEnclave.isAvailable,
+        consoleLoggedIn: loggedIn.ok,
         consoleUnlocked: session.ok,
         consoleDetail: session.detail,
         hostUUID: hardwareUUID(),
@@ -1172,7 +1181,7 @@ func cmdSudoUnseal(args: [String]) -> Int32 {
         logErr("Refusing sudo unseal: must be invoked by /usr/bin/sudo")
         return 1
     }
-    let session = isUnlockedConsoleSession()
+    let session = checkConsoleSession(allowLockedScreen: true)
     guard session.ok else {
         logErr("Refusing sudo unseal: \(session.detail)")
         return 1
@@ -1204,7 +1213,7 @@ func cmdSudoUnseal(args: [String]) -> Int32 {
         }
         let envelope = try decodeEnvelopeString(rawStr)
         let key = try initOrLoadSEKey(createIfMissing: false)
-        var secretBytes = try unsealToData(envelope, expectedDeviceID: expectedDeviceID, using: key)
+        var secretBytes = try unsealToData(envelope, expectedDeviceID: expectedDeviceID, using: key, allowLockedScreen: true)
         defer { zeroData(&secretBytes) }
         FileHandle.standardOutput.write(secretBytes)
         FileHandle.standardOutput.write(Data([0x0A]))

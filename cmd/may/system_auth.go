@@ -453,6 +453,9 @@ func runSystemAuthDialog(args []string, config cliConfig, deps dependencies) err
 			return errors.New("OneNodSystemAuth.app disconnected before observing a dialog")
 		}
 		if ev.Event == "error" {
+			if ev.Error == "console_session_locked" {
+				return errors.New("cannot approve macOS system dialog: screen is locked (unlock this Mac first)")
+			}
 			return fmt.Errorf("OneNodSystemAuth.app error: %s", ev.Error)
 		}
 		if ev.Event != "dialog_observed" {
@@ -660,6 +663,22 @@ func runSystemAuthSudo(args []string, config cliConfig, deps dependencies) error
 	helperBin, err := systemAuthBinaryPath()
 	if err != nil {
 		return err
+	}
+	// Fail fast before requesting a phone approval if there is no active logged-in console session.
+	if statusOut, statusErr := exec.Command(helperBin, "status").Output(); statusErr == nil {
+		var st struct {
+			ConsoleLoggedIn *bool  `json:"consoleLoggedIn"`
+			ConsoleUnlocked *bool  `json:"consoleUnlocked"`
+			ConsoleDetail   string `json:"consoleDetail"`
+		}
+		if json.Unmarshal(statusOut, &st) == nil {
+			if st.ConsoleLoggedIn != nil && !*st.ConsoleLoggedIn {
+				return fmt.Errorf("cannot run sudo system-auth: %s", st.ConsoleDetail)
+			}
+			if st.ConsoleLoggedIn == nil && st.ConsoleUnlocked != nil && !*st.ConsoleUnlocked {
+				return fmt.Errorf("cannot run sudo system-auth: %s", st.ConsoleDetail)
+			}
+		}
 	}
 	sudoCmdLine, err := formatSudoCommand(sudoArgs)
 	if err != nil {
@@ -900,6 +919,22 @@ func runSystemAuthSudoAskpass(args []string, config cliConfig, deps dependencies
 	helperBin, err := systemAuthBinaryPath()
 	if err != nil {
 		return err
+	}
+	// Fail fast before requesting a phone approval if there is no active logged-in console session.
+	if statusOut, statusErr := exec.Command(helperBin, "status").Output(); statusErr == nil {
+		var st struct {
+			ConsoleLoggedIn *bool  `json:"consoleLoggedIn"`
+			ConsoleUnlocked *bool  `json:"consoleUnlocked"`
+			ConsoleDetail   string `json:"consoleDetail"`
+		}
+		if json.Unmarshal(statusOut, &st) == nil {
+			if st.ConsoleLoggedIn != nil && !*st.ConsoleLoggedIn {
+				return fmt.Errorf("cannot run sudo system-auth: %s", st.ConsoleDetail)
+			}
+			if st.ConsoleLoggedIn == nil && st.ConsoleUnlocked != nil && !*st.ConsoleUnlocked {
+				return fmt.Errorf("cannot run sudo system-auth: %s", st.ConsoleDetail)
+			}
+		}
 	}
 	credential, err := deps.keychain.Load()
 	if err != nil {
