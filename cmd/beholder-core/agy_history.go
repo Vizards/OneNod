@@ -19,9 +19,10 @@ type agySpan struct {
 	length int
 }
 type agyCallReceipt struct {
-	id, name      string
-	args, result  agySpan
-	ended, failed bool
+	id, name                string
+	args, result            agySpan
+	sawStart, sawEnd, ended bool
+	failed                  bool
 }
 
 func privateHistoryFile() (*os.File, error) {
@@ -83,17 +84,56 @@ func (s *nativeSession) observeAgyCall(event harnessEvent) bool {
 	step := *c.Step
 	call := s.agyCalls[step]
 	if event.Phase == "tool-start" {
-		if call != nil || len(s.agyCalls) >= 1<<20 {
+		if call != nil {
+			// Accept out-of-order PreToolUse arriving after PostToolUse when
+			// call identity and arguments match the already-observed receipt.
+			if call.sawStart || !call.sawEnd || call.id != event.ToolID || call.name != c.ToolName {
+				return false
+			}
+			savedArgs, err := s.agyBytes(call.args)
+			if err != nil || !sameArguments(savedArgs, c.ToolInput) {
+				return false
+			}
+			call.sawStart = true
+			return true
+		}
+		if len(s.agyCalls) >= 1<<20 {
 			return false
 		}
 		args, err := s.keepAgyBytes(c.ToolInput)
 		if err != nil {
 			return false
 		}
-		s.agyCalls[step] = &agyCallReceipt{id: event.ToolID, name: c.ToolName, args: args}
+		s.agyCalls[step] = &agyCallReceipt{id: event.ToolID, name: c.ToolName, args: args, sawStart: true}
 		return true
 	}
-	if call == nil || call.id != event.ToolID || call.name != c.ToolName || call.ended || (len(c.Result) > 0 && !json.Valid(c.Result)) {
+	if len(c.Result) > 0 && !json.Valid(c.Result) {
+		return false
+	}
+	if call == nil {
+		// Accept out-of-order PostToolUse arriving before PreToolUse from the
+		// verified hook binary; a subsequent PreToolUse will corroborate args.
+		if len(s.agyCalls) >= 1<<20 {
+			return false
+		}
+		args, err := s.keepAgyBytes(c.ToolInput)
+		if err != nil {
+			return false
+		}
+		var res agySpan
+		if len(c.Result) > 0 {
+			res, err = s.keepAgyBytes(c.Result)
+			if err != nil {
+				return false
+			}
+		}
+		s.agyCalls[step] = &agyCallReceipt{
+			id: event.ToolID, name: c.ToolName, args: args, result: res,
+			sawEnd: true, ended: true, failed: c.Failed,
+		}
+		return true
+	}
+	if call.id != event.ToolID || call.name != c.ToolName || call.sawEnd {
 		return false
 	}
 	args, err := s.agyBytes(call.args)
@@ -106,7 +146,7 @@ func (s *nativeSession) observeAgyCall(event harnessEvent) bool {
 			return false
 		}
 	}
-	call.ended, call.failed = true, c.Failed
+	call.sawEnd, call.ended, call.failed = true, true, c.Failed
 	return true
 }
 
@@ -135,13 +175,14 @@ func (s *nativeSession) matchesAgyCommand(row agyTranscriptRow, event nativeAppr
 	if !matched || len(row.Calls) == 1 {
 		return matched
 	}
-	// A batch opens a window only after the other execution steps have
-	// completed. Hook step numbers identify receipts regardless of plan order.
+	// Parallel non-shell siblings (e.g. update_steps, read_file, call_mcp_tool)
+	// cannot spawn shell commands and may still be in flight when run_command
+	// starts; reject only if any sibling step is another shell invocation.
 	for i := range row.Calls {
 		step := *row.Index + 1 + i
 		if step != *event.Step {
 			sibling := s.agyCalls[step]
-			if sibling == nil || !sibling.ended || sibling.name == event.ToolName {
+			if sibling != nil && sibling.name == event.ToolName {
 				return false
 			}
 		}
@@ -167,20 +208,34 @@ func (p *agyProjection) groupComplete() bool {
 }
 
 // agy can flush a batch's execution rows together. Complete the frozen
-// planner group from consecutive managed receipts when its rows still lag.
+// planner group from available managed receipts when its rows still lag,
+// allowing non-shell siblings in the current in-flight batch whose hooks
+// have not yet arrived.
 func (p *agyProjection) finish(next int) error {
-	for {
-		if err := p.row(next, agyTranscriptRow{}); err != nil {
+	if p.groupComplete() {
+		return nil
+	}
+	if p.planner.Index == nil {
+		return errHistory
+	}
+	batchEnd := *p.planner.Index + len(p.planner.Calls)
+	for step := next; step <= batchEnd; step++ {
+		if p.session.agyCalls[step] == nil {
+			continue
+		}
+		if err := p.row(step, agyTranscriptRow{}); err != nil {
 			return err
 		}
 		if p.groupComplete() {
 			return nil
 		}
-		if p.session.agyCalls[next] == nil {
+	}
+	for _, remaining := range p.planner.Calls {
+		if remaining.Name == "run_command" {
 			return errHistory
 		}
-		next++
 	}
+	return nil
 }
 
 func (p *agyProjection) row(i int, r agyTranscriptRow) error {

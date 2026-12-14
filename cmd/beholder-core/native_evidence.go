@@ -325,10 +325,18 @@ func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, p
 	}
 	if store.harness == "agy" && (event.Phase == "tool-start" || event.Phase == "tool-end") {
 		if !s.observeAgyCall(event) {
-			s.conflict = true
+			s.generation++
+			clear(s.active)
+			s.activeTurn = false
 			return responseWithError(r, "agy-call-unverified")
 		}
 		if c.ToolName != store.shellTool() {
+			r.Accepted = true
+			return r
+		}
+		// If PostToolUse already arrived before PreToolUse for a fast shell command,
+		// do not open a stale active window for an already-completed execution.
+		if event.Phase == "tool-start" && c.Step != nil && s.agyCalls[*c.Step] != nil && s.agyCalls[*c.Step].ended {
 			r.Accepted = true
 			return r
 		}
@@ -399,12 +407,14 @@ func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, p
 		s.active[event.ToolID] = nil
 		if store.harness != "agy" {
 			if code := s.bindReceiptTool(store.harness, c); code != "" {
+				delete(s.active, event.ToolID)
 				return responseWithError(r, code)
 			}
 		}
 		if store.harness == "dsh" {
 			snapshot, err := dshHistory(s, event.ToolID, *c)
 			if err != nil {
+				delete(s.active, event.ToolID)
 				return responseWithError(r, "dsh-history-unavailable")
 			}
 			c.History = nil
@@ -414,6 +424,7 @@ func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, p
 		raw, source, step, err := store.readTurn(s, *c, b.allowedUID, nativeTurnRead{})
 		defer clear(raw)
 		if err != nil || (store.harness == "agy" && (!s.activeTurn || s.anchor == nil || s.anchor.step != step || s.anchor.prompt != sha256.Sum256([]byte(c.Prompt)) || !os.SameFile(source.file, s.anchor.file))) {
+			delete(s.active, event.ToolID)
 			return responseWithError(r, store.harness+"-turn-unverified")
 		}
 		var snapshot nativeTranscript
@@ -425,6 +436,7 @@ func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, p
 			}
 		}
 		if err != nil {
+			delete(s.active, event.ToolID)
 			return responseWithError(r, store.harness+"-history-unavailable")
 		}
 		s.active[event.ToolID] = &nativeTool{snapshot: snapshot, source: *source, event: *c, opened: b.now(), step: step}
