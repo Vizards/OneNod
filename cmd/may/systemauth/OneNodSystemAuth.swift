@@ -466,14 +466,97 @@ func axIsConfirmedGone(_ el: AXUIElement) -> Bool {
 struct LADialogMatch {
     let uiAgentPID: pid_t
     let window: AXUIElement
-    let secureField: AXUIElement
+    let secureField: AXUIElement?
     let confirmButton: AXUIElement?
+    let usePasswordButton: AXUIElement?
     let title: String
     let staticTexts: [String]
 }
 
-func findLADialog() -> LADialogMatch? {
+struct LAWindowInspection {
+    let secureField: AXUIElement?
+    let confirmButton: AXUIElement?
+    let usePasswordButton: AXUIElement?
+    let title: String
+    let staticTexts: [String]
+}
+
+func normalizedButtonTitle(_ raw: String) -> String {
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    while s.hasSuffix("…") || s.hasSuffix(".") {
+        s.removeLast()
+    }
+    return s.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+func isUsePasswordButtonTitle(_ raw: String) -> Bool {
+    let switchTitles: Set<String> = [
+        "使用密码", "输入密码", "使用密碼", "輸入密碼",
+        "Use Password", "Enter Password"
+    ]
+    return switchTitles.contains(normalizedButtonTitle(raw))
+}
+
+func inspectLAWindow(_ win: AXUIElement) -> LAWindowInspection {
+    var secureFields: [AXUIElement] = []
+    var buttons: [AXUIElement] = []
+    var texts: [String] = []
+    var queue: [AXUIElement] = [win]
+    while !queue.isEmpty {
+        let cur = queue.removeFirst()
+        let role = axString(cur, kAXRoleAttribute) ?? ""
+        let subrole = axString(cur, kAXSubroleAttribute) ?? ""
+        if role == kAXTextFieldRole && subrole == kAXSecureTextFieldSubrole {
+            secureFields.append(cur)
+        } else if role == kAXButtonRole {
+            buttons.append(cur)
+        } else if role == kAXStaticTextRole {
+            if let t = axString(cur, kAXValueAttribute), !t.isEmpty {
+                texts.append(t)
+            }
+        }
+        queue.append(contentsOf: axChildren(cur))
+    }
+
+    let settableField: AXUIElement? =
+        (secureFields.count == 1 && axIsSettable(secureFields[0], kAXValueAttribute))
+        ? secureFields[0]
+        : nil
+
+    var confirmBtn: AXUIElement? = nil
+    var usePasswordBtn: AXUIElement? = nil
+    if settableField != nil {
+        confirmBtn = axAttr(win, kAXDefaultButtonAttribute)
+        if confirmBtn == nil {
+            let okTitles: Set<String> = [
+                "好", "OK", "确定", "確定", "解锁", "解鎖", "Unlock",
+                "使用密码", "使用密碼", "Use Password", "允许", "允許", "Allow"
+            ]
+            confirmBtn = buttons.first { btn in
+                let raw = axString(btn, kAXTitleAttribute) ?? axString(btn, kAXDescriptionAttribute) ?? ""
+                return okTitles.contains(normalizedButtonTitle(raw))
+            }
+        }
+    } else {
+        usePasswordBtn = buttons.first { btn in
+            let raw = axString(btn, kAXTitleAttribute) ?? axString(btn, kAXDescriptionAttribute) ?? ""
+            return isUsePasswordButtonTitle(raw)
+        }
+    }
+
+    let winTitle = axString(win, kAXTitleAttribute) ?? texts.first ?? "macOS System Authentication"
+    return LAWindowInspection(
+        secureField: settableField,
+        confirmButton: confirmBtn,
+        usePasswordButton: usePasswordBtn,
+        title: winTitle,
+        staticTexts: texts
+    )
+}
+
+func findLADialog(reasonContains: String? = nil) -> LADialogMatch? {
     let apps = NSRunningApplication.runningApplications(withBundleIdentifier: kLAUIAgentBundleID)
+    var biometricFallback: LADialogMatch? = nil
     for app in apps {
         guard isVerifiedAppleLAUIAgent(pid: app.processIdentifier) else {
             continue
@@ -481,47 +564,57 @@ func findLADialog() -> LADialogMatch? {
         let appEl = AXUIElementCreateApplication(app.processIdentifier)
         let windows: [AXUIElement] = axAttr(appEl, kAXWindowsAttribute) ?? []
         for win in windows {
-            var secureFields: [AXUIElement] = []
-            var buttons: [AXUIElement] = []
-            var texts: [String] = []
-            var queue: [AXUIElement] = [win]
-            while !queue.isEmpty {
-                let cur = queue.removeFirst()
-                let role = axString(cur, kAXRoleAttribute) ?? ""
-                let subrole = axString(cur, kAXSubroleAttribute) ?? ""
-                if role == kAXTextFieldRole && subrole == kAXSecureTextFieldSubrole {
-                    secureFields.append(cur)
-                } else if role == kAXButtonRole {
-                    buttons.append(cur)
-                } else if role == kAXStaticTextRole {
-                    if let t = axString(cur, kAXValueAttribute), !t.isEmpty {
-                        texts.append(t)
-                    }
+            let info = inspectLAWindow(win)
+            if let sub = reasonContains, !sub.isEmpty {
+                let joined = ([info.title] + info.staticTexts).joined(separator: " ")
+                if !joined.contains(sub) {
+                    continue
                 }
-                queue.append(contentsOf: axChildren(cur))
             }
-            if secureFields.count == 1 && axIsSettable(secureFields[0], kAXValueAttribute) {
-                var confirmBtn: AXUIElement? = axAttr(win, kAXDefaultButtonAttribute)
-                if confirmBtn == nil {
-                    let okTitles = ["好", "OK", "确定", "解锁", "Unlock", "使用密码", "Use Password", "允许", "Allow"]
-                    confirmBtn = buttons.first { btn in
-                        let t = axString(btn, kAXTitleAttribute) ?? ""
-                        return okTitles.contains(t)
-                    }
-                }
-                let winTitle = axString(win, kAXTitleAttribute) ?? texts.first ?? "macOS System Authentication"
+            if let field = info.secureField {
                 return LADialogMatch(
                     uiAgentPID: app.processIdentifier,
                     window: win,
-                    secureField: secureFields[0],
-                    confirmButton: confirmBtn,
-                    title: winTitle,
-                    staticTexts: texts
+                    secureField: field,
+                    confirmButton: info.confirmButton,
+                    usePasswordButton: nil,
+                    title: info.title,
+                    staticTexts: info.staticTexts
+                )
+            }
+            if biometricFallback == nil, let switchBtn = info.usePasswordButton {
+                biometricFallback = LADialogMatch(
+                    uiAgentPID: app.processIdentifier,
+                    window: win,
+                    secureField: nil,
+                    confirmButton: nil,
+                    usePasswordButton: switchBtn,
+                    title: info.title,
+                    staticTexts: info.staticTexts
                 )
             }
         }
     }
-    return nil
+    return biometricFallback
+}
+
+func findPasswordWindowInPID(_ pid: pid_t, reasonContains: String?) -> (AXUIElement, LAWindowInspection)? {
+    guard isVerifiedAppleLAUIAgent(pid: pid) else { return nil }
+    let appEl = AXUIElementCreateApplication(pid)
+    let windows: [AXUIElement] = axAttr(appEl, kAXWindowsAttribute) ?? []
+    var candidates: [(AXUIElement, LAWindowInspection)] = []
+    for win in windows {
+        let info = inspectLAWindow(win)
+        guard info.secureField != nil else { continue }
+        if let sub = reasonContains, !sub.isEmpty {
+            let joined = ([info.title] + info.staticTexts).joined(separator: " ")
+            if !joined.contains(sub) {
+                continue
+            }
+        }
+        candidates.append((win, info))
+    }
+    return candidates.count == 1 ? candidates[0] : nil
 }
 
 // MARK: - Live Log Stream for LA Caller PID Detection
@@ -1104,12 +1197,7 @@ func cmdDialogSession(args: [String]) -> Int32 {
     let waitDeadline = Date().addingTimeInterval(timeoutSec)
     var matched: LADialogMatch? = nil
     while Date() < waitDeadline {
-        if let m = findLADialog() {
-            let joined = m.staticTexts.joined(separator: " ")
-            if let sub = reasonContains, !sub.isEmpty, !joined.contains(sub) {
-                Thread.sleep(forTimeInterval: 0.1)
-                continue
-            }
+        if let m = findLADialog(reasonContains: reasonContains) {
             matched = m
             break
         }
@@ -1135,7 +1223,8 @@ func cmdDialogSession(args: [String]) -> Int32 {
         "event": "dialog_observed",
         "initiator": initiator,
         "reason": reasonText,
-        "ui_agent_pid": Int(dialog.uiAgentPID)
+        "ui_agent_pid": Int(dialog.uiAgentPID),
+        "auth_mode": dialog.secureField != nil ? "password" : "biometric_fallback"
     ]
     if let c = caller {
         observedEvent["caller_pid"] = Int(c.pid)
@@ -1146,7 +1235,9 @@ func cmdDialogSession(args: [String]) -> Int32 {
     }
     sendSocketJSON(fd, observedEvent)
 
-    // Monitor dialog liveness while waiting for may's command over socket
+    // Monitor dialog liveness while waiting for may's command over socket.
+    // Keep Touch ID / Apple Watch prompts untouched so the user can approve locally faster;
+    // if the user completes or dismisses the dialog locally, report dialog_lost immediately.
     let flags = fcntl(fd, F_GETFL, 0)
     _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
 
@@ -1156,7 +1247,8 @@ func cmdDialogSession(args: [String]) -> Int32 {
 
     while Date() < commandDeadline {
         let sess = isUnlockedConsoleSession()
-        if !sess.ok || axIsConfirmedGone(dialog.window) || axIsConfirmedGone(dialog.secureField) {
+        let fieldGone = dialog.secureField.map { axIsConfirmedGone($0) } ?? false
+        if !sess.ok || axIsConfirmedGone(dialog.window) || fieldGone {
             sendSocketJSON(fd, ["event": "dialog_lost", "reason": sess.ok ? "dialog_closed" : "session_locked"])
             return 0
         }
@@ -1184,17 +1276,72 @@ func cmdDialogSession(args: [String]) -> Int32 {
                         return 1
                     }
                     let expectedDeviceID = obj["device_id"] as? String ?? ""
-                    // Final liveness, Apple UIAgent signature, deadline, and console session check before decrypting
+                    // Final liveness, Apple UIAgent signature, deadline, and console session check before transitioning/decrypting
                     let finalSession = isUnlockedConsoleSession()
                     guard finalSession.ok,
                           Date() < authDeadline,
                           isVerifiedAppleLAUIAgent(pid: dialog.uiAgentPID),
-                          axIsAlive(dialog.window),
-                          axIsAlive(dialog.secureField),
-                          axIsSettable(dialog.secureField, kAXValueAttribute) else {
+                          axIsAlive(dialog.window) else {
                         sendSocketJSON(fd, ["event": "filled", "ok": false, "error": "dialog_or_session_invalidated"])
                         return 1
                     }
+
+                    // Resolve the password field: if the sheet is still in Touch ID / Apple Watch mode,
+                    // press "Use Password..." only now (after explicit Passkey approval) and wait for the field.
+                    var activeWindow = dialog.window
+                    let currentInfo = inspectLAWindow(activeWindow)
+                    var activeField = currentInfo.secureField
+                    var activeConfirmButton = currentInfo.confirmButton ?? dialog.confirmButton
+
+                    if activeField == nil {
+                        guard let switchBtn = currentInfo.usePasswordButton ?? dialog.usePasswordButton,
+                              axIsAlive(switchBtn) else {
+                            sendSocketJSON(fd, ["event": "filled", "ok": false, "error": "password_fallback_unavailable"])
+                            return 1
+                        }
+                        let switchErr = AXUIElementPerformAction(switchBtn, kAXPressAction as CFString)
+                        guard switchErr == .success else {
+                            sendSocketJSON(fd, ["event": "filled", "ok": false, "error": "ax_switch_password_failed_\(switchErr.rawValue)"])
+                            return 1
+                        }
+                        let transitionDeadline = min(authDeadline, Date().addingTimeInterval(3.0))
+                        while Date() < transitionDeadline {
+                            guard isUnlockedConsoleSession().ok,
+                                  isVerifiedAppleLAUIAgent(pid: dialog.uiAgentPID) else {
+                                sendSocketJSON(fd, ["event": "filled", "ok": false, "error": "dialog_or_session_invalidated"])
+                                return 1
+                            }
+                            if axIsAlive(activeWindow) {
+                                let updated = inspectLAWindow(activeWindow)
+                                if let f = updated.secureField {
+                                    activeField = f
+                                    activeConfirmButton = updated.confirmButton
+                                    break
+                                }
+                            } else if let (newWin, newInfo) = findPasswordWindowInPID(
+                                dialog.uiAgentPID,
+                                reasonContains: reasonContains
+                            ), let f = newInfo.secureField {
+                                activeWindow = newWin
+                                activeField = f
+                                activeConfirmButton = newInfo.confirmButton
+                                break
+                            }
+                            Thread.sleep(forTimeInterval: 0.05)
+                        }
+                    }
+
+                    guard let targetField = activeField,
+                          isUnlockedConsoleSession().ok,
+                          Date() < authDeadline,
+                          isVerifiedAppleLAUIAgent(pid: dialog.uiAgentPID),
+                          axIsAlive(activeWindow),
+                          axIsAlive(targetField),
+                          axIsSettable(targetField, kAXValueAttribute) else {
+                        sendSocketJSON(fd, ["event": "filled", "ok": false, "error": "password_field_not_ready"])
+                        return 1
+                    }
+
                     do {
                         let envelope = try decodeEnvelopeString(envStr)
                         let key = try initOrLoadSEKey(createIfMissing: false)
@@ -1210,7 +1357,7 @@ func cmdDialogSession(args: [String]) -> Int32 {
                             return 1
                         }
                         let setErr = AXUIElementSetAttributeValue(
-                            dialog.secureField,
+                            targetField,
                             kAXValueAttribute as CFString,
                             secretStr as CFTypeRef
                         )
@@ -1231,15 +1378,15 @@ func cmdDialogSession(args: [String]) -> Int32 {
                             return 1
                         }
                         var submitErr: AXError = .failure
-                        if let btn = dialog.confirmButton {
+                        if let btn = activeConfirmButton {
                             submitErr = AXUIElementPerformAction(btn, kAXPressAction as CFString)
                         } else {
-                            submitErr = AXUIElementPerformAction(dialog.secureField, kAXConfirmAction as CFString)
+                            submitErr = AXUIElementPerformAction(targetField, kAXConfirmAction as CFString)
                         }
                         let closeDeadline = Date().addingTimeInterval(5.0)
                         var closed = false
                         while Date() < closeDeadline {
-                            if axIsConfirmedGone(dialog.secureField) || axIsConfirmedGone(dialog.window) {
+                            if axIsConfirmedGone(targetField) || axIsConfirmedGone(activeWindow) {
                                 closed = true
                                 break
                             }
