@@ -12,8 +12,17 @@ static int native_matches(int pid, const char *hash, int claude) {
     const void *key = kSecGuestAttributePid, *value = number;
     CFDictionaryRef attributes = CFDictionaryCreate(NULL, &key, &value, 1,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFStringRef text = CFStringCreateWithFormat(NULL, NULL,
-        claude ? CFSTR("anchor apple generic and identifier \"com.anthropic.claude-code\" and certificate leaf[subject.OU] = Q6L2SF6YDW and cdhash H\"%s\"") : CFSTR("anchor apple generic and identifier cli and certificate leaf[subject.OU] = EQHXZ8M8AV and cdhash H\"%s\""), hash);
+    CFStringRef text = NULL;
+    if (hash != NULL && hash[0] != '\0') {
+        text = CFStringCreateWithFormat(NULL, NULL,
+            claude ? CFSTR("anchor apple generic and identifier \"com.anthropic.claude-code\" and certificate leaf[subject.OU] = Q6L2SF6YDW and cdhash H\"%s\"")
+                   : CFSTR("anchor apple generic and identifier cli and certificate leaf[subject.OU] = EQHXZ8M8AV and cdhash H\"%s\""),
+            hash);
+    } else {
+        text = claude
+            ? CFRetain(CFSTR("anchor apple generic and identifier \"com.anthropic.claude-code\" and certificate leaf[subject.OU] = Q6L2SF6YDW"))
+            : CFRetain(CFSTR("anchor apple generic and identifier cli and certificate leaf[subject.OU] = EQHXZ8M8AV"));
+    }
     SecRequirementRef requirement = NULL;
     SecCodeRef code = NULL;
     int ok = attributes && text &&

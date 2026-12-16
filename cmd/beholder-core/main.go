@@ -93,9 +93,9 @@ func main() {
 		return nil
 	})
 	flag.StringVar(&probeWorker, "probe-worker", "", "exact hook executable for the observation fixture")
-	flag.Func("agy-runtime", "agy executable eligible for production signing as CDHash=/absolute/path (repeatable)", func(v string) error { agyRuntimes = append(agyRuntimes, v); return nil })
+	flag.Func("agy-runtime", "agy executable, directory prefix, or CDHash=/absolute/path eligible for production signing (repeatable)", func(v string) error { agyRuntimes = append(agyRuntimes, v); return nil })
 	flag.StringVar(&agyRoot, "agy-session-root", "", "absolute native agy brain directory")
-	flag.Func("claude-runtime", "Claude Code executable eligible for production signing as CDHash=/absolute/path (repeatable)", func(v string) error { claudeRuntimes = append(claudeRuntimes, v); return nil })
+	flag.Func("claude-runtime", "Claude Code executable, directory prefix, or CDHash=/absolute/path eligible for production signing (repeatable)", func(v string) error { claudeRuntimes = append(claudeRuntimes, v); return nil })
 	flag.StringVar(&claudeRoot, "claude-session-root", "", "absolute Claude projects directory")
 	flag.Parse()
 
@@ -158,9 +158,11 @@ func main() {
 				fatal("invalid " + registration.harness + " evidence configuration")
 			}
 			for _, registered := range core.nativeStores {
-				for path := range store.runtimes {
-					if registered.runtimes[path] != "" {
-						fatal("executable registered for multiple harnesses")
+				for _, rule := range store.runtimes {
+					for _, other := range registered.runtimes {
+						if rule.overlaps(other) {
+							fatal("executable registered for multiple harnesses")
+						}
 					}
 				}
 			}

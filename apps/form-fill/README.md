@@ -1,6 +1,6 @@
 # OneNod Form Fill
 
-OneNod Form Fill is an optional macOS app for filling web forms in Chrome. An agent supplies the page URL, CSS selectors, and OneNod field references. The extension fills the selected fields after OneNod authorizes the reads. The same command works with usernames, passwords, and custom fields on HTTP and HTTPS pages. Pass `--submit` when the agent should also click the page's submit button.
+OneNod Form Fill is an optional macOS app for filling web forms and performing OneNod-approved browser clicks (such as OAuth consent, device-flow confirmation, or CLI login pages) in Chrome. For form filling, an agent supplies the page URL, CSS selectors, and OneNod field references, and the extension fills the selected fields after OneNod authorizes the reads. For browser confirmations, the agent inspects the open page and submits a `click` request; the extension extracts the real page origin, path, title, OAuth parameters, visible summary, and button text, requests an interactive OneNod Passkey approval (`system.auth` `browser.action`), and clicks only after verifying the exact tab, document, and control are unchanged.
 
 ## Install in Chrome
 
@@ -39,6 +39,21 @@ Inspect the page for its exact URL and selectors. Use `may catalog search` to id
 - For a multi-step login, call `fill` on each page. Omit `--submit` to leave the fields filled for a later action.
 - `submit_dispatched` means the extension dispatched a click. Verify the destination URL and visible text on the signed-in page to confirm login. If the connection drops during submission, check the page before retrying.
 - If the CLI reports `no_extension_connected`, click the extension's toolbar icon to reconnect. The extension also retries automatically.
+
+## Approve and click a browser confirmation (OAuth / Device Flow)
+
+Use `probe --url-prefix ... --inspect` to discover an open OAuth or confirmation tab and read its visible buttons, checkboxes, and inputs (read-only; never reads password values, cookies, or Web Storage). Then call `click` with the target selector:
+
+```sh
+./form-fill probe --url-prefix 'https://example.org/oauth' --inspect
+./form-fill click --url-prefix 'https://example.org/oauth' \
+  --selector 'button[type="submit"]'
+```
+
+- Pass `--checkbox CSS` (repeatable) to ensure consent checkboxes are checked before clicking.
+- Pass `--input CSS VALUE` (repeatable) for non-secret values such as OAuth Device Flow user codes. Password inputs (`input[type=password]`) are rejected (`password_input_rejected`); use `fill` with a Vault reference for secrets.
+- The extension—not the caller—captures the real `origin`, `path`, `document.title`, standard OAuth query parameters (`client_id`, `scope`/`resource`, `redirect_uri` host), visible page summary, and button label shown on the OneNod phone approval card.
+- Every `click` requires a fresh interactive Passkey approval via `may system-auth browser-approve`. The extension re-verifies the exact tab, document, URL, and DOM controls immediately before clicking, then reports the execution receipt back to the Gateway.
 
 ## Credential handling and trust
 

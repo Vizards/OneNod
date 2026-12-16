@@ -2,14 +2,25 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  assertLegacyAuthorizationDurationMatches,
   GatewayHttpError,
+  readDecisionBody,
   readDecisionVerifyBody,
 } from "../src/worker/approval-http.js";
 
-function verifyRequest(
-  authorizationDuration?: "4-hours" | "12-hours",
-): Request {
+function optionsRequest(authorizationDuration?: "4-hours" | "12-hours"): Request {
+  return new Request("https://gateway.example/options", {
+    body: JSON.stringify({
+      ...(authorizationDuration
+        ? { authorization_duration: authorizationDuration }
+        : {}),
+      decision: "approve",
+    }),
+    headers: { "content-type": "application/json" },
+    method: "POST",
+  });
+}
+
+function verifyRequest(authorizationDuration?: "4-hours" | "12-hours"): Request {
   return new Request("https://gateway.example/verify", {
     body: JSON.stringify({
       ...(authorizationDuration
@@ -24,49 +35,28 @@ function verifyRequest(
   });
 }
 
-test("new approval clients may omit authorization duration at verify", async () => {
-  const body = await readDecisionVerifyBody(verifyRequest(), {
-    allowLegacyAuthorizationDuration: true,
-  });
+test("approval options and verify accept one-time decisions without duration", async () => {
+  const options = await readDecisionBody(optionsRequest());
+  assert.equal(options.decision, "approve");
 
-  assert.equal(body.authorization_duration, undefined);
+  const verified = await readDecisionVerifyBody(verifyRequest());
+  assert.equal(verified.decision, "approve");
+  assert.equal(verified.challenge_id, "challenge-a");
 });
 
-test("alpha.20 approval verify may repeat its challenge-bound duration", async () => {
-  const body = await readDecisionVerifyBody(verifyRequest("4-hours"), {
-    allowLegacyAuthorizationDuration: true,
-  });
-
-  assert.equal(body.authorization_duration, "4-hours");
-  assert.doesNotThrow(() =>
-    assertLegacyAuthorizationDurationMatches(
-      body.authorization_duration,
-      "4-hours",
-    ),
+test("approval options and verify reject retired authorization_duration fields", async () => {
+  await assert.rejects(
+    readDecisionBody(optionsRequest("4-hours")),
+    (error: unknown) =>
+      error instanceof GatewayHttpError &&
+      error.code === "request_schema_invalid" &&
+      error.status === 400,
   );
-});
-
-test("legacy duration remains forbidden on non-approval decision endpoints", async () => {
   await assert.rejects(
     readDecisionVerifyBody(verifyRequest("4-hours")),
     (error: unknown) =>
-      error instanceof GatewayHttpError && error.code === "request_schema_invalid",
-  );
-});
-
-test("approval verify rejects a duration not bound into its challenge", () => {
-  assert.throws(
-    () => assertLegacyAuthorizationDurationMatches("12-hours", "4-hours"),
-    (error: unknown) =>
       error instanceof GatewayHttpError &&
-      error.code === "authorization_duration_mismatch" &&
-      error.status === 400,
-  );
-  assert.throws(
-    () => assertLegacyAuthorizationDurationMatches("4-hours", undefined),
-    (error: unknown) =>
-      error instanceof GatewayHttpError &&
-      error.code === "authorization_duration_mismatch" &&
+      error.code === "request_schema_invalid" &&
       error.status === 400,
   );
 });

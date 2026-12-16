@@ -114,7 +114,11 @@ To opt in on macOS, configure Core's existing `serve` mode with
 `--agy-session-root` pointing to the native brain directory. A session can
 submit evidence for model review with this setting alone. For production
 signing, Core's existing runtime check uses an optional
-`--agy-runtime <CDHash>=<absolute-executable-path>` per approved build.
+`--agy-runtime <absolute-directory-or-executable>` (or legacy
+`<CDHash>=<absolute-executable-path>`) per approved installation root or build.
+Without an explicit `CDHash`, Core verifies the live process's Apple-generic
+Google Developer ID signature (`EQHXZ8M8AV`, identifier `cli`) and path prefix
+so minor `agy` updates do not require re-pinning Core.
 
 Configure the native `SessionStart`, `PreInvocation`, `PreToolUse`,
 `PostToolUse` and `Stop` hooks. All invoke the exact managed worker directly:
@@ -158,9 +162,12 @@ Standalone Claude Code and an embedded Claude Code process use the same
 `--harness claude` worker. On macOS, set `--claude-session-root` to the
 absolute Claude projects directory (normally `~/.claude/projects` expanded
 for the requester). This enables model review. For production signing,
-`--claude-runtime <CDHash>=<absolute-executable-path>` identifies each
-approved build. Core checks its live Developer ID signature and CDHash. A host can bundle its own copy or use the
-standalone executable. Both must load the native hooks.
+`--claude-runtime <absolute-directory-or-executable>` (or legacy
+`<CDHash>=<absolute-executable-path>`) identifies each approved installation
+root or build. Core checks its live Apple-generic Anthropic Developer ID
+signature (`Q6L2SF6YDW`, identifier `com.anthropic.claude-code`), and enforces
+an exact `CDHash` only when explicitly specified. A host can bundle its own copy
+or use the standalone executable. Both must load the native hooks.
 
 In the Claude settings loaded for the session, register command hooks for
 `SessionStart`, `UserPromptSubmit`, `Stop`, `StopFailure`, `PreCompact`

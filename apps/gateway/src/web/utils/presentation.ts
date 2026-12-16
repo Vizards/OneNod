@@ -3,8 +3,6 @@ import type {
   ApprovalAction,
   ApprovalStatus,
   RequestSummary,
-  SecretAuthorizationDuration,
-  SshAuthorizationDuration,
 } from "@onenod/protocol";
 
 import { ApiError } from "../api";
@@ -14,6 +12,11 @@ export { formatCountdown, shortIdentifier } from "./presentation-core";
 export const statusCopy: Record<ApprovalStatus, string> = {
   approved: "Approved",
   consumed: "Released",
+  checking: "Waiting for Mac",
+  verified: "Verified",
+  cancelled: "Cancelled",
+  failed: "Failed",
+  unknown: "Result unknown",
   authenticating: "Authenticating",
   denied: "Denied",
   error: "Needs attention",
@@ -25,6 +28,11 @@ export const statusCopy: Record<ApprovalStatus, string> = {
 export const statusClass: Record<ApprovalStatus, string> = {
   approved: "border-success-border bg-success-muted text-success",
   consumed: "border-success-border bg-success-muted text-success",
+  checking: "border-focus/40 bg-focus/10 text-focus",
+  verified: "border-success-border bg-success-muted text-success",
+  cancelled: "border-subtle bg-muted text-secondary",
+  failed: "border-danger-border bg-danger-muted text-danger-text",
+  unknown: "border-warning-border bg-warning-muted text-warning",
   authenticating: "border-focus/40 bg-focus/10 text-focus",
   denied: "border-danger-border bg-danger-muted text-danger-text",
   error: "border-danger-border bg-danger-muted text-danger-text",
@@ -33,27 +41,12 @@ export const statusClass: Record<ApprovalStatus, string> = {
   submitting: "border-focus/40 bg-focus/10 text-focus",
 };
 
-export const sshAuthorizationDurationCopy: Record<SshAuthorizationDuration, string> = {
-  "until-lock": "Until Lock mode",
-  "until-agent-quits": "Until SSH Agent quits",
-  "4-hours": "For 4 hours",
-  "12-hours": "For 12 hours",
-  "24-hours": "For 24 hours",
-};
-
-export const sshAuthorizationDurations = Object.keys(
-  sshAuthorizationDurationCopy,
-) as SshAuthorizationDuration[];
-
-export const secretAuthorizationDurations: SecretAuthorizationDuration[] = [
-  "until-lock",
-  "4-hours",
-  "12-hours",
-  "24-hours",
-];
-
 export function approvalActionCopy(action: ApprovalAction): string {
   switch (action) {
+    case "system.auth":
+      return "Mac system auth";
+    case "system.auth.check":
+      return "One-time device check";
     case "credential.use":
       return "Use credential";
     case "secret.read":
@@ -86,6 +79,22 @@ export function applicationSignerCopy(
 export function approvalQuestion(request: RequestSummary): string {
   const application = request.client.application;
   switch (request.action) {
+    case "system.auth":
+      if (request.systemAuth?.kind === "macos.sudo") {
+        return `Allow sudo on ${request.requesterName}?`;
+      }
+      if (request.systemAuth?.kind === "browser.action") {
+        let host = request.systemAuth.origin ?? "browser";
+        try {
+          if (request.systemAuth.origin) host = new URL(request.systemAuth.origin).host;
+        } catch {
+          // keep fallback host
+        }
+        return `Allow “${request.systemAuth.actionLabel ?? "confirm"}” on ${host} (${request.requesterName})?`;
+      }
+      return `Allow ${request.systemAuth?.initiator ?? application} system auth on ${request.requesterName}?`;
+    case "system.auth.check":
+      return `Run a Mac check for ${application}?`;
     case "credential.use":
       return `Allow ${application} to use “${request.targetLabel}”?`;
     case "secret.read":

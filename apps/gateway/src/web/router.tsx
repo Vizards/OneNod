@@ -6,7 +6,6 @@ import {
 } from "@tanstack/react-router";
 
 import { ActivityPage } from "./activity/activity-page";
-import { AuthorizationsPage } from "./authorizations/authorizations-page";
 import { NotFoundPage } from "./components/common";
 import { ManagementPage } from "./management/management-page";
 import { parseManagementSection } from "./management/management-section";
@@ -45,12 +44,6 @@ const beholderReviewRoute = createRoute({
   component: BeholderReviewPage,
 });
 
-const authorizationsRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: "/authorizations",
-  component: AuthorizationsPage,
-});
-
 const managementRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/management",
@@ -65,7 +58,6 @@ const routeTree = rootRoute.addChildren([
   requestsRoute,
   beholderReviewRoute,
   activityRoute,
-  authorizationsRoute,
   managementRoute,
 ]);
 

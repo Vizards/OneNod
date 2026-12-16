@@ -1,4 +1,4 @@
-import type { ApplicationIdentity, RequestListResponse, SecretAuthorizationDuration, SshAuthorizationDuration, SystemHealthResponse } from "@onenod/protocol";
+import type { RequestListResponse, SystemHealthResponse } from "@onenod/protocol";
 
 import type { GatewayReleaseChannel } from "../release.js";
 
@@ -37,47 +37,7 @@ export interface HumanManagement {
   devices: HumanDeviceSummary[];
   requesters: RequesterSummary[];
   serverTime: string;
-  secretAuthorizations: SecretAuthorizationSummary[];
-  sshAuthorizations: SshAuthorizationSummary[];
 }
-
-export interface SecretAuthorizationSummary {
-  application: string;
-  applicationIdentity: VerifiedApplicationIdentity;
-  createdAt: string;
-  duration: SecretAuthorizationDuration;
-  expiresAt?: string;
-  fieldId: string;
-  fieldLabel: string;
-  fieldType: string;
-  id: string;
-  itemId: string;
-  itemTitle: string;
-  itemVersion: number;
-  requesterDeviceId: string;
-  useCount: number;
-}
-
-export interface SshAuthorizationSummary {
-  application: string;
-  applicationIdentity: VerifiedApplicationIdentity;
-  createdAt: string;
-  duration: SshAuthorizationDuration;
-  expiresAt?: string;
-  fingerprint: string;
-  id: string;
-  itemId: string;
-  itemTitle: string;
-  itemVersion: number;
-  requesterDeviceId: string;
-  scopeKind: "application";
-  useCount: number;
-}
-
-export type VerifiedApplicationIdentity = Extract<
-  ApplicationIdentity,
-  { assurance: "verified-code-signature" }
->;
 
 export interface DeviceRegistrationInput {
   device_id: string;
@@ -114,12 +74,6 @@ export interface GatewaySystemHealthResponse extends SystemHealthResponse {
 
 export interface PaginatedRequestListResponse extends RequestListResponse {
   nextCursor?: string;
-  serverTime: string;
-}
-
-export interface AuthorizationSummary {
-  activeCount: number;
-  nextExpiryAt?: string;
   serverTime: string;
 }
 

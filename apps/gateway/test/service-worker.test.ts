@@ -169,7 +169,92 @@ test("a rejected app badge update cannot turn a visible push into a failed event
   assert.equal(data?.url, "/requests#request-test");
 });
 
-test("a notification click focuses the selected app client before and after navigation", async () => {
+test("a same-path notification click focuses and messages the existing client without reloading", async () => {
+  const source = await readFile(
+    new URL("../public/service-worker.js", import.meta.url),
+    "utf8",
+  );
+  const listeners = new Map<string, (event: unknown) => void>();
+  const calls: string[] = [];
+  const posted: unknown[] = [];
+  const appClient = {
+    focused: false,
+    url: "https://onenod.example-account.workers.dev/requests",
+    visibilityState: "visible",
+    async focus() {
+      calls.push("focus:existing");
+      return appClient;
+    },
+    async navigate(url: string) {
+      calls.push(`navigate:${url}`);
+      return appClient;
+    },
+    postMessage(message: unknown) {
+      calls.push("postMessage");
+      posted.push(message);
+    },
+  };
+  const self = {
+    addEventListener(name: string, listener: (event: unknown) => void) {
+      listeners.set(name, listener);
+    },
+    clients: {
+      claim: async () => undefined,
+      matchAll: async () => [appClient],
+      openWindow: async () => {
+        throw new Error("unexpected_open_window");
+      },
+    },
+    location: { origin: "https://onenod.example-account.workers.dev" },
+    navigator: {
+      async clearAppBadge() {
+        calls.push("badge:clear");
+      },
+    },
+    registration: { showNotification: async () => undefined },
+    skipWaiting() {},
+  };
+  const caches = {
+    delete: async () => true,
+    keys: async () => [],
+    match: async () => undefined,
+    open: async () => ({ addAll: async () => undefined }),
+  };
+  vm.runInNewContext(source, { caches, console, Promise, self, URL });
+
+  const notificationClick = listeners.get("notificationclick");
+  assert.ok(notificationClick);
+  let lifetime: Promise<unknown> | undefined;
+  notificationClick({
+    notification: {
+      close() {
+        calls.push("close");
+      },
+      data: { url: "/requests#request-request-id" },
+    },
+    waitUntil(promise: Promise<unknown>) {
+      lifetime = promise;
+    },
+  });
+
+  assert.ok(lifetime);
+  await assert.doesNotReject(lifetime);
+  assert.deepEqual(calls, [
+    "close",
+    "badge:clear",
+    "focus:existing",
+    "postMessage",
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(posted)), [
+    {
+      hash: "#request-request-id",
+      type: "onenod:focus-request",
+      url: "https://onenod.example-account.workers.dev/requests#request-request-id",
+    },
+  ]);
+});
+
+test("a cross-path notification click focuses the selected app client before and after navigation", async () => {
   const source = await readFile(
     new URL("../public/service-worker.js", import.meta.url),
     "utf8",
@@ -184,7 +269,7 @@ test("a notification click focuses the selected app client before and after navi
   };
   const appClient = {
     focused: false,
-    url: "https://onenod.example-account.workers.dev/requests",
+    url: "https://onenod.example-account.workers.dev/activity",
     visibilityState: "visible",
     async focus() {
       calls.push("focus:existing");
