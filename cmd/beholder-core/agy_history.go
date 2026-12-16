@@ -163,33 +163,16 @@ func (s *nativeSession) matchesAgyCommand(row agyTranscriptRow, event nativeAppr
 	if json.Unmarshal(event.ToolInput, &input) != nil || input.CommandLine == "" {
 		return false
 	}
-	matched := false
 	for _, plan := range row.Calls {
 		if plan.Name != event.ToolName {
 			continue
 		}
 		args, err := json.Marshal(plan.Args)
-		if matched || err != nil || !sameArguments(args, event.ToolInput) {
-			return false
-		}
-		matched = true
-	}
-	if !matched || len(row.Calls) == 1 {
-		return matched
-	}
-	// Parallel non-shell siblings (e.g. update_steps, read_file, call_mcp_tool)
-	// cannot spawn shell commands and may still be in flight when run_command
-	// starts; reject only if any sibling step is another shell invocation.
-	for i := range row.Calls {
-		step := *row.Index + 1 + i
-		if step != *event.Step {
-			sibling := s.agyCalls[step]
-			if sibling != nil && sibling.name == event.ToolName {
-				return false
-			}
+		if err == nil && sameArguments(args, event.ToolInput) {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 // Process one planner group at a time. The planner omits call IDs, so each
@@ -211,8 +194,8 @@ func (p *agyProjection) groupComplete() bool {
 
 // agy can flush a batch's execution rows together. Complete the frozen
 // planner group from available managed receipts when its rows still lag,
-// allowing non-shell siblings in the current in-flight batch whose hooks
-// have not yet arrived.
+// tolerating parallel sibling calls in the current in-flight batch whose
+// hooks have not yet landed. The caller still requires projection.history.pending.
 func (p *agyProjection) finish(next int) error {
 	if p.groupComplete() {
 		return nil
@@ -230,11 +213,6 @@ func (p *agyProjection) finish(next int) error {
 		}
 		if p.groupComplete() {
 			return nil
-		}
-	}
-	for _, remaining := range p.planner.Calls {
-		if remaining.Name == "run_command" {
-			return errHistory
 		}
 	}
 	return nil
@@ -341,14 +319,28 @@ func agyObservationStart(f *os.File, size int64) (int64, int, error) {
 	return offset, step, nil
 }
 
-// The native execution step and task identifier corroborate a foreground
+// The native execution steps and task identifiers corroborate a foreground
 // handoff. A text-only planner reply (and optional manage_task status polls)
-// may follow while the background command continues running.
+// may follow while one or more background commands continue running.
 type agyBackgroundCheck struct {
 	session          string
-	step             int
+	steps            map[int]bool
 	allowStatusPoll  bool
+	runningSteps     map[int]bool
 	running, replied bool
+}
+
+func newAgyBackgroundCheck(session string, steps []int, allowStatusPoll bool) agyBackgroundCheck {
+	stepSet := make(map[int]bool, len(steps))
+	for _, step := range steps {
+		stepSet[step] = true
+	}
+	return agyBackgroundCheck{
+		session:         session,
+		steps:           stepSet,
+		allowStatusPoll: allowStatusPoll,
+		runningSteps:    map[int]bool{},
+	}
 }
 
 func agyBackgroundMarker(session string, step int, row agyTranscriptRow) bool {
@@ -379,6 +371,14 @@ func (b *agyBackgroundCheck) acceptsTailRow(i int, row agyTranscriptRow) bool {
 	if b == nil {
 		return row.Type != "PLANNER_RESPONSE"
 	}
+	if b.steps[i] && agyBackgroundMarker(b.session, i, row) {
+		b.running = true
+		if b.runningSteps == nil {
+			b.runningSteps = map[int]bool{}
+		}
+		b.runningSteps[i] = true
+		return true
+	}
 	if b.running {
 		if row.Type == "PLANNER_RESPONSE" {
 			if row.Source == "MODEL" && row.Status == "DONE" && len(row.Calls) == 0 && row.Content != "" {
@@ -393,11 +393,7 @@ func (b *agyBackgroundCheck) acceptsTailRow(i int, row agyTranscriptRow) bool {
 		if b.allowStatusPoll {
 			return row.Type == "SYSTEM_MESSAGE" || row.Type == "GENERIC"
 		}
-		return false
-	}
-	if agyBackgroundMarker(b.session, b.step, row) {
-		b.running = true
-		return true
+		return row.Type == "GENERIC"
 	}
 	return row.Type != "PLANNER_RESPONSE"
 }
@@ -415,45 +411,73 @@ func verifyProcessAncestry(ancestry []processIdentity) bool {
 	return true
 }
 
-// Recheck a foreground request already submitted from this command (including
-// when the command transitioned to background while awaiting model review).
-func (store *nativeEvidenceStore) recheckAgyCommand(s *nativeSession, id string, tool *nativeTool, generation uint64, callCount int, ancestry []processIdentity, uid uint32) bool {
-	open := s.generation == generation && s.active[id] == tool
-	stopped := s.generation == generation+1 && s.agyStoppedAt == s.generation && !s.activeTurn
-	if (s.generation != generation && !stopped) || tool.event.Step == nil {
+// Recheck a foreground agy request (single or concurrent candidates) already
+// submitted from this turn, including if it transitioned to background while
+// awaiting model review.
+func (store *nativeEvidenceStore) recheckAgyCommand(s *nativeSession, candidates []agyCandidate, anchor agyCandidate, turnGen uint64, ancestry []processIdentity, uid uint32) bool {
+	open := s.turnGeneration == turnGen && s.activeTurn
+	stopped := s.turnGeneration == turnGen+1 && s.agyStoppedAt == s.turnGeneration && !s.activeTurn
+	if !open && !stopped {
 		return false
 	}
-	call := s.agyCalls[*tool.event.Step]
-	if call == nil || call.id != id || call.failed || (!open && !stopped && !call.ended) {
+	steps := make([]int, 0, len(candidates))
+	stillActive := false
+	for _, cand := range candidates {
+		if cand.tool == nil || cand.tool.event.Step == nil {
+			continue
+		}
+		call := s.agyCalls[*cand.tool.event.Step]
+		if call == nil || call.id != cand.id || call.failed {
+			continue
+		}
+		if open && s.active[cand.id] == cand.tool {
+			stillActive = true
+		}
+		steps = append(steps, *cand.tool.event.Step)
+	}
+	if len(steps) == 0 || (open && !stillActive) {
 		return false
 	}
-	background := agyBackgroundCheck{session: s.id, step: *tool.event.Step}
-	_, _, step, err := store.readTurn(s, tool.event, uid, nativeTurnRead{prior: &tool.source, background: &background})
-	if err != nil || step != tool.step {
+	background := newAgyBackgroundCheck(s.id, steps, false)
+	_, _, step, err := store.readTurn(s, anchor.tool.event, uid, nativeTurnRead{prior: &anchor.tool.source, background: &background})
+	if err != nil || step != anchor.tool.step {
 		return false
 	}
 	if open && !background.running {
 		return true
 	}
-	if !background.running || (stopped && !background.replied) || len(s.agyCalls) != callCount {
+	if !background.running || (stopped && !background.replied) {
 		return false
 	}
 	return verifyProcessAncestry(ancestry)
 }
 
-// Recheck an ongoing verified background command (such as a multi-commit git
-// rebase) pinned to its original shell root process after Stop.
-func (store *nativeEvidenceStore) recheckAgyBackground(s *nativeSession, bg *agyBackgroundTool, ancestry []processIdentity, uid uint32) bool {
-	if bg == nil || bg.tool == nil || bg.tool.event.Step == nil || s.agyBackground != bg || len(s.active) != 0 {
+// Recheck an ongoing verified background agy command set (single or concurrent
+// backgrounded commands) after Stop.
+func (store *nativeEvidenceStore) recheckAgyBackground(s *nativeSession, bg *agyBackgroundSet, candidates []agyCandidate, anchor agyCandidate, ancestry []processIdentity, uid uint32) bool {
+	if bg == nil || s.agyBackground != bg || len(s.active) != 0 || anchor.tool == nil || anchor.tool.event.Step == nil {
 		return false
 	}
-	call := s.agyCalls[*bg.tool.event.Step]
-	if call == nil || call.id != bg.id || call.failed {
+	steps := make([]int, 0, len(candidates))
+	for _, cand := range candidates {
+		if cand.tool == nil || cand.tool.event.Step == nil {
+			continue
+		}
+		if bg.tools[cand.id] != cand.tool {
+			continue
+		}
+		call := s.agyCalls[*cand.tool.event.Step]
+		if call == nil || call.id != cand.id || call.failed {
+			continue
+		}
+		steps = append(steps, *cand.tool.event.Step)
+	}
+	if len(steps) == 0 {
 		return false
 	}
-	background := agyBackgroundCheck{session: s.id, step: *bg.tool.event.Step, allowStatusPoll: true}
-	_, _, step, err := store.readTurn(s, bg.tool.event, uid, nativeTurnRead{prior: &bg.tool.source, background: &background})
-	if err != nil || step != bg.tool.step || !background.running {
+	background := newAgyBackgroundCheck(s.id, steps, true)
+	_, _, step, err := store.readTurn(s, anchor.tool.event, uid, nativeTurnRead{prior: &anchor.tool.source, background: &background})
+	if err != nil || step != anchor.tool.step || !background.running {
 		return false
 	}
 	return verifyProcessAncestry(ancestry)

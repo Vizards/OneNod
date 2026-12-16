@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -118,7 +119,8 @@ func TestMatchesAgyCommandAllowsParallelNonShellSiblingsAndRejectsParallelShells
 		t.Fatal("expected unique run_command alongside in-flight non-shell siblings to match")
 	}
 
-	// Two run_command calls in the same batch must still be rejected.
+	// Two run_command calls in the same batch must BOTH match their planned args,
+	// while an unplanned command in the same batch must still be rejected.
 	dualShellRow := agyTranscriptRow{
 		Index: intPtr(20),
 		Calls: []struct {
@@ -134,8 +136,24 @@ func TestMatchesAgyCommandAllowsParallelNonShellSiblingsAndRejectsParallelShells
 		ToolInput: json.RawMessage(`{"CommandLine":"git commit -m test"}`),
 		Step:      intPtr(21),
 	}
-	if s.matchesAgyCommand(dualShellRow, ev2) {
-		t.Fatal("expected batch with two run_command calls to be rejected")
+	if !s.matchesAgyCommand(dualShellRow, ev2) {
+		t.Fatal("expected first planned run_command in dual-shell batch to match")
+	}
+	ev3 := nativeApprovalContext{
+		ToolName:  "run_command",
+		ToolInput: json.RawMessage(`{"CommandLine":"ls"}`),
+		Step:      intPtr(22),
+	}
+	if !s.matchesAgyCommand(dualShellRow, ev3) {
+		t.Fatal("expected second planned run_command in dual-shell batch to match")
+	}
+	evForged := nativeApprovalContext{
+		ToolName:  "run_command",
+		ToolInput: json.RawMessage(`{"CommandLine":"rm -rf /"}`),
+		Step:      intPtr(22),
+	}
+	if s.matchesAgyCommand(dualShellRow, evForged) {
+		t.Fatal("expected unplanned CommandLine to be rejected")
 	}
 }
 
@@ -345,25 +363,25 @@ func TestObserveNativeAgyRecoveryAndActiveCleanup(t *testing.T) {
 		t.Fatalf("expected s.active to remain empty after already-ended shell tool-start, got %+v", s.active)
 	}
 
-	// 3. A rejected tool-start (agy-turn-unverified) must clean up s.active instead of leaking nil.
-	appendLine(t, transcriptPath, `{"step_index":1,"created_at":"2026-12-14T10:00:01Z","type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"","tool_calls":[{"name":"run_command","args":{"CommandLine":"cmd1"}},{"name":"run_command","args":{"CommandLine":"cmd2"}}]}`)
+	// 3. A rejected tool-start (unplanned command -> agy-turn-unverified) must clean up s.active instead of leaking nil.
+	appendLine(t, transcriptPath, `{"step_index":1,"created_at":"2026-12-14T10:00:01Z","type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"","tool_calls":[{"name":"run_command","args":{"CommandLine":"cmd1"}}]}`)
 	resp = b.observeNative(store, harnessEvent{
 		Harness:   "agy",
 		Phase:     "tool-start",
 		SessionID: sessionID,
-		ToolID:    "bad-dual-1",
+		ToolID:    "bad-unplanned-1",
 		Context: &nativeApprovalContext{
 			EventName:      "PreToolUse",
 			TranscriptPath: transcriptPath,
 			CWD:            root,
 			Prompt:         "first turn",
 			ToolName:       "run_command",
-			ToolInput:      json.RawMessage(`{"CommandLine":"cmd1"}`),
+			ToolInput:      json.RawMessage(`{"CommandLine":"cmd-forged"}`),
 			Step:           intPtr(3),
 		},
 	}, peer)
 	if resp.Accepted || errorCode(resp) != "agy-turn-unverified" {
-		t.Fatalf("expected agy-turn-unverified for dual run_command batch, got accepted=%v code=%q", resp.Accepted, errorCode(resp))
+		t.Fatalf("expected agy-turn-unverified for unplanned command, got accepted=%v code=%q", resp.Accepted, errorCode(resp))
 	}
 	if len(s.active) != 0 {
 		t.Fatalf("expected failed tool-start to clean up s.active, got %+v", s.active)
@@ -700,16 +718,176 @@ func TestAgySettledStepEvictionPreventsFalseOverlap(t *testing.T) {
 		t.Fatalf("expected step 6 to evict backgrounded RUNNING step 4, got accepted=%v code=%q", resp.Accepted, errorCode(resp))
 	}
 
-	// 4. True active overlap (step 6 has NOT written DONE or RUNNING to transcript) MUST STILL be rejected!
+	// 4. An unplanned command while step 6 is active MUST still be rejected with agy-turn-unverified
+	// without corrupting step 6 in s.active.
 	now = now.Add(2 * time.Second)
 	resp = b.observeNative(store, harnessEvent{
-		Harness: "agy", Phase: "tool-start", SessionID: sessionID, ToolID: "overlap-1",
+		Harness: "agy", Phase: "tool-start", SessionID: sessionID, ToolID: "unplanned-1",
 		Context: &nativeApprovalContext{
 			EventName: "PreToolUse", TranscriptPath: transcriptPath, CWD: root, Prompt: "build and commit",
 			ToolName: "run_command", ToolInput: json.RawMessage(`{"CommandLine":"echo race"}`), Step: intPtr(8),
 		},
 	}, hookPeer)
-	if resp.Accepted || errorCode(resp) != "agy-tool-overlap" {
-		t.Fatalf("expected unsettled active step 6 to trigger agy-tool-overlap, got accepted=%v code=%q", resp.Accepted, errorCode(resp))
+	if resp.Accepted || errorCode(resp) != "agy-turn-unverified" {
+		t.Fatalf("expected unplanned command to fail with agy-turn-unverified, got accepted=%v code=%q", resp.Accepted, errorCode(resp))
+	}
+	s := store.sessions[rawProcessRef(run)]
+	if len(s.active) != 1 || s.active["status-1"] == nil {
+		t.Fatalf("expected step 6 to remain intact in s.active after failed sibling, got %+v", s.active)
+	}
+}
+
+func TestAgyConcurrentParallelRunCommandsCandidateSet(t *testing.T) {
+	root := t.TempDir()
+	sessionID := "77777777-7777-4777-8777-777777777777"
+	logDir := filepath.Join(root, sessionID, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	transcriptPath := filepath.Join(logDir, "transcript_full.jsonl")
+	appendLine(t, transcriptPath, `{"step_index":0,"created_at":"2026-12-16T16:23:15Z","type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\ncommit duetlens and publish agent-config\n</USER_REQUEST>"}`)
+
+	store, err := newNativeEvidenceStore("agy", root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.root.Close()
+
+	uid := uint32(os.Getuid())
+	hookPath := filepath.Join(root, "beholder-hook")
+	now := time.Date(2026, 12, 16, 16, 25, 29, 0, time.UTC)
+	run := processIdentity{PID: 7000, StartSeconds: 1700000000, StartMicroseconds: 1, UID: uid, RealUID: uid, Path: "/tmp/agy"}
+	shell1 := processIdentity{PID: 7001, ParentPID: 7000, StartSeconds: uint64(now.Unix() + 2), StartMicroseconds: 0, UID: uid, RealUID: uid, Path: "/bin/zsh"}
+	shell2 := processIdentity{PID: 7002, ParentPID: 7000, StartSeconds: uint64(now.Unix() + 3), StartMicroseconds: 0, UID: uid, RealUID: uid, Path: "/bin/zsh"}
+	shell3 := processIdentity{PID: 7003, ParentPID: 7000, StartSeconds: uint64(now.Unix() + 4), StartMicroseconds: 0, UID: uid, RealUID: uid, Path: "/bin/zsh"}
+	signer1 := processIdentity{PID: 7011, ParentPID: 7001, StartSeconds: uint64(now.Unix() + 5), StartMicroseconds: 0, UID: uid, RealUID: uid, Path: "/tmp/may-ssh-sign"}
+	signer2 := processIdentity{PID: 7012, ParentPID: 7002, StartSeconds: uint64(now.Unix() + 5), StartMicroseconds: 0, UID: uid, RealUID: uid, Path: "/tmp/may-ssh-sign"}
+	signer3 := processIdentity{PID: 7013, ParentPID: 7003, StartSeconds: uint64(now.Unix() + 5), StartMicroseconds: 0, UID: uid, RealUID: uid, Path: "/tmp/may-ssh-sign"}
+
+	procs := map[int]processIdentity{
+		7000: run, 7001: shell1, 7002: shell2, 7003: shell3,
+		7011: signer1, 7012: signer2, 7013: signer3,
+	}
+	origInspect := inspectProcessFunc
+	inspectProcessFunc = func(pid int) (processIdentity, error) {
+		if p, ok := procs[pid]; ok {
+			return p, nil
+		}
+		return processIdentity{}, os.ErrNotExist
+	}
+	defer func() { inspectProcessFunc = origInspect }()
+
+	hookPeer := processChain{
+		Nodes: []processIdentity{
+			{PID: 7099, ParentPID: 7000, StartSeconds: uint64(now.Unix()), StartMicroseconds: 2, UID: uid, RealUID: uid, Path: hookPath},
+			run,
+		},
+	}
+	peer1 := processChain{Nodes: []processIdentity{signer1, shell1, run}}
+	peer2 := processChain{Nodes: []processIdentity{signer2, shell2, run}}
+	peer3 := processChain{Nodes: []processIdentity{signer3, shell3, run}}
+
+	b := &broker{
+		allowedUID:      uid,
+		trustedHookPath: hookPath,
+		trustMode:       "development",
+		now:             func() time.Time { return now },
+		processAlive:    func(p processIdentity) bool { _, ok := procs[p.PID]; return ok },
+		nativeStores:    []*nativeEvidenceStore{store},
+		key:             make([]byte, 32),
+	}
+
+	// 1. Anchor turn 0.
+	resp := b.observeNative(store, harnessEvent{
+		Harness: "agy", Phase: "prompt", SessionID: sessionID,
+		Context: &nativeApprovalContext{EventName: "PreInvocation", TranscriptPath: transcriptPath, CWD: root, Prompt: "commit duetlens and publish agent-config"},
+	}, hookPeer)
+	if !resp.Accepted {
+		t.Fatalf("PreInvocation failed: %+v", resp)
+	}
+
+	// 2. PLANNER_RESPONSE issues two parallel run_command calls (duetlens + agent-config).
+	cmd1Input := json.RawMessage(`{"CommandLine":"git -C /tmp/duetlens commit -m fix && git push"}`)
+	cmd2Input := json.RawMessage(`{"CommandLine":"/tmp/agent-config/bin/agent-config publish"}`)
+	appendLine(t, transcriptPath, `{"step_index":1,"created_at":"2026-12-16T16:25:29Z","type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"","tool_calls":[{"name":"run_command","args":{"CommandLine":"git -C /tmp/duetlens commit -m fix && git push"}},{"name":"run_command","args":{"CommandLine":"/tmp/agent-config/bin/agent-config publish"}}]}`)
+
+	resp = b.observeNative(store, harnessEvent{
+		Harness: "agy", Phase: "tool-start", SessionID: sessionID, ToolID: "call-duetlens",
+		Context: &nativeApprovalContext{
+			EventName: "PreToolUse", TranscriptPath: transcriptPath, CWD: root, Prompt: "commit duetlens and publish agent-config",
+			ToolName: "run_command", ToolInput: cmd1Input, Step: intPtr(2),
+		},
+	}, hookPeer)
+	if !resp.Accepted {
+		t.Fatalf("first parallel run_command PreToolUse failed: code=%q", errorCode(resp))
+	}
+	now = now.Add(time.Second)
+	resp = b.observeNative(store, harnessEvent{
+		Harness: "agy", Phase: "tool-start", SessionID: sessionID, ToolID: "call-agent-config",
+		Context: &nativeApprovalContext{
+			EventName: "PreToolUse", TranscriptPath: transcriptPath, CWD: root, Prompt: "commit duetlens and publish agent-config",
+			ToolName: "run_command", ToolInput: cmd2Input, Step: intPtr(3),
+		},
+	}, hookPeer)
+	if !resp.Accepted {
+		t.Fatalf("second parallel run_command PreToolUse failed: code=%q", errorCode(resp))
+	}
+
+	// 3. Foreground admitNative for shell2 (born after both opened) produces concurrent-tool-candidates.
+	target := operationTarget{Surface: "ssh", Operation: "sign", TargetKind: "git-commit"}
+	now = now.Add(5 * time.Second)
+	admit := b.admitNative(store, peer2, "nonce-fg-2", target)
+	if !admit.Accepted || admit.approvalSource == nil {
+		t.Fatalf("foreground parallel admitNative failed: accepted=%v code=%q", admit.Accepted, errorCode(admit))
+	}
+	if admit.Envelope.Host.ToolName != "concurrent-tool-candidates" ||
+		admit.Envelope.Attribution.Result != "task-bound-tool-candidates" ||
+		admit.Envelope.Attribution.BindingMethod != "process-birth-candidate-set" ||
+		admit.Envelope.Attribution.ToolRefMatched ||
+		admit.Envelope.Attribution.ToolUseRef != "" ||
+		admit.Envelope.Attribution.LateBindingCandidateCount != 2 {
+		t.Fatalf("unexpected concurrent attribution envelope: host=%+v attr=%+v", admit.Envelope.Host, admit.Envelope.Attribution)
+	}
+	ti := string(admit.decisionContext.ToolInput)
+	if !strings.Contains(ti, `"kind":"concurrent-tool-candidates"`) || !strings.Contains(ti, "duetlens") || !strings.Contains(ti, "agent-config") {
+		t.Fatalf("expected both concurrent commands in decisionContext.ToolInput, got: %s", ti)
+	}
+	if !admit.approvalSource.stillBound() {
+		t.Fatal("expected foreground parallel stillBound() to pass")
+	}
+	admit.approvalSource.snapshot.close()
+
+	// 4. Both parallel commands move to background, model replies, and Stop fires.
+	appendLine(t, transcriptPath, `{"step_index":2,"created_at":"2026-12-16T16:25:56Z","type":"GENERIC","source":"MODEL","status":"RUNNING","content":"Created At: 2026-12-17T00:25:56+08:00\nTool is running as a background task with task id: `+sessionID+`/task-2\nLogs..."}`)
+	appendLine(t, transcriptPath, `{"step_index":3,"created_at":"2026-12-16T16:25:56Z","type":"GENERIC","source":"MODEL","status":"RUNNING","content":"Created At: 2026-12-17T00:25:56+08:00\nTool is running as a background task with task id: `+sessionID+`/task-3\nLogs..."}`)
+	appendLine(t, transcriptPath, `{"step_index":4,"created_at":"2026-12-16T16:26:22Z","type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Waiting for duetlens push and agent-config publish."}`)
+
+	now = now.Add(20 * time.Second)
+	resp = b.observeNative(store, harnessEvent{
+		Harness: "agy", Phase: "turn-end", SessionID: sessionID,
+		Context: &nativeApprovalContext{EventName: "Stop", TranscriptPath: transcriptPath, CWD: root, Prompt: "commit duetlens and publish agent-config"},
+	}, hookPeer)
+	if !resp.Accepted {
+		t.Fatalf("Stop failed: %+v", resp)
+	}
+
+	// 5. After Stop, BOTH shell1 and shell2 can admit background signing requests,
+	// while a 3rd unauthorized shell3 is rejected!
+	now = now.Add(15 * time.Second)
+	bg1 := b.admitNative(store, peer1, "nonce-bg-1", target)
+	if !bg1.Accepted || bg1.approvalSource == nil || !bg1.approvalSource.stillBound() {
+		t.Fatalf("background shell1 admit failed: accepted=%v code=%q", bg1.Accepted, errorCode(bg1))
+	}
+	bg1.approvalSource.snapshot.close()
+
+	bg2 := b.admitNative(store, peer2, "nonce-bg-2", target)
+	if !bg2.Accepted || bg2.approvalSource == nil || !bg2.approvalSource.stillBound() {
+		t.Fatalf("background shell2 admit failed: accepted=%v code=%q", bg2.Accepted, errorCode(bg2))
+	}
+	bg2.approvalSource.snapshot.close()
+
+	bg3 := b.admitNative(store, peer3, "nonce-bg-3", target)
+	if bg3.Accepted || errorCode(bg3) != "agy-execution-unverified" {
+		t.Fatalf("expected 3rd unauthorized shell to be rejected with agy-execution-unverified, got accepted=%v code=%q", bg3.Accepted, errorCode(bg3))
 	}
 }
