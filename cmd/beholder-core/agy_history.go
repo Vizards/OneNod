@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 // Hook results need not be repeated in the native transcript. Keep their
@@ -340,11 +342,34 @@ func agyObservationStart(f *os.File, size int64) (int64, int, error) {
 }
 
 // The native execution step and task identifier corroborate a foreground
-// handoff. A text-only planner reply may follow while the signer still waits.
+// handoff. A text-only planner reply (and optional manage_task status polls)
+// may follow while the background command continues running.
 type agyBackgroundCheck struct {
 	session          string
 	step             int
+	allowStatusPoll  bool
 	running, replied bool
+}
+
+func agyBackgroundMarker(session string, step int, row agyTranscriptRow) bool {
+	if row.Index == nil || *row.Index != step || row.Type != "GENERIC" || row.Source != "MODEL" || row.Status != "RUNNING" {
+		return false
+	}
+	_, rest, _ := strings.Cut(row.Content, "\n")
+	marker, _, _ := strings.Cut(rest, "\n")
+	return marker == fmt.Sprintf("Tool is running as a background task with task id: %s/task-%d", session, step)
+}
+
+func agyIsStatusPollOnly(row agyTranscriptRow) bool {
+	if row.Type != "PLANNER_RESPONSE" || row.Source != "MODEL" || row.Status != "DONE" || len(row.Calls) == 0 {
+		return false
+	}
+	for _, c := range row.Calls {
+		if c.Name != "manage_task" {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *agyBackgroundCheck) acceptsTailRow(i int, row agyTranscriptRow) bool {
@@ -355,21 +380,43 @@ func (b *agyBackgroundCheck) acceptsTailRow(i int, row agyTranscriptRow) bool {
 		return row.Type != "PLANNER_RESPONSE"
 	}
 	if b.running {
-		b.replied = i == b.step+1 && row.Type == "PLANNER_RESPONSE" && row.Source == "MODEL" &&
-			row.Status == "DONE" && len(row.Calls) == 0 && row.Content != ""
-		return b.replied
+		if row.Type == "PLANNER_RESPONSE" {
+			if row.Source == "MODEL" && row.Status == "DONE" && len(row.Calls) == 0 && row.Content != "" {
+				b.replied = true
+				return true
+			}
+			if b.allowStatusPoll && agyIsStatusPollOnly(row) {
+				return true
+			}
+			return false
+		}
+		if b.allowStatusPoll {
+			return row.Type == "SYSTEM_MESSAGE" || row.Type == "GENERIC"
+		}
+		return false
 	}
-	if i == b.step && row.Type == "GENERIC" && row.Status == "RUNNING" {
-		_, rest, _ := strings.Cut(row.Content, "\n")
-		marker, _, _ := strings.Cut(rest, "\n")
-		b.running = row.Source == "MODEL" && marker == fmt.Sprintf("Tool is running as a background task with task id: %s/task-%d", b.session, i)
-		return b.running
+	if agyBackgroundMarker(b.session, b.step, row) {
+		b.running = true
+		return true
 	}
 	return row.Type != "PLANNER_RESPONSE"
 }
 
-// Recheck only the request already submitted from this command. A handoff
-// closes the admission window for subsequent credential operations.
+var inspectProcessFunc = inspectProcess
+
+func verifyProcessAncestry(ancestry []processIdentity) bool {
+	for _, original := range ancestry {
+		current, err := inspectProcessFunc(original.PID)
+		if err != nil || rawProcessRef(current) != rawProcessRef(original) || current.ParentPID != original.ParentPID ||
+			current.UID != original.UID || current.RealUID != original.RealUID || original.Path == "" || current.Path != original.Path {
+			return false
+		}
+	}
+	return true
+}
+
+// Recheck a foreground request already submitted from this command (including
+// when the command transitioned to background while awaiting model review).
 func (store *nativeEvidenceStore) recheckAgyCommand(s *nativeSession, id string, tool *nativeTool, generation uint64, callCount int, ancestry []processIdentity, uid uint32) bool {
 	open := s.generation == generation && s.active[id] == tool
 	stopped := s.generation == generation+1 && s.agyStoppedAt == s.generation && !s.activeTurn
@@ -391,16 +438,79 @@ func (store *nativeEvidenceStore) recheckAgyCommand(s *nativeSession, id string,
 	if !background.running || (stopped && !background.replied) || len(s.agyCalls) != callCount {
 		return false
 	}
-	// Also check each intervening parent and executable. An orphaned signer
-	// or a replacement process cannot inherit this in-flight authorization.
-	for _, original := range ancestry {
-		current, err := inspectProcess(original.PID)
-		if err != nil || rawProcessRef(current) != rawProcessRef(original) || current.ParentPID != original.ParentPID ||
-			current.UID != original.UID || current.RealUID != original.RealUID || original.Path == "" || current.Path != original.Path {
+	return verifyProcessAncestry(ancestry)
+}
+
+// Recheck an ongoing verified background command (such as a multi-commit git
+// rebase) pinned to its original shell root process after Stop.
+func (store *nativeEvidenceStore) recheckAgyBackground(s *nativeSession, bg *agyBackgroundTool, ancestry []processIdentity, uid uint32) bool {
+	if bg == nil || bg.tool == nil || bg.tool.event.Step == nil || s.agyBackground != bg || len(s.active) != 0 {
+		return false
+	}
+	call := s.agyCalls[*bg.tool.event.Step]
+	if call == nil || call.id != bg.id || call.failed {
+		return false
+	}
+	background := agyBackgroundCheck{session: s.id, step: *bg.tool.event.Step, allowStatusPoll: true}
+	_, _, step, err := store.readTurn(s, bg.tool.event, uid, nativeTurnRead{prior: &bg.tool.source, background: &background})
+	if err != nil || step != bg.tool.step || !background.running {
+		return false
+	}
+	return verifyProcessAncestry(ancestry)
+}
+
+// Check whether an older active agy run_command step has already settled in the
+// native transcript (completed as DONE or handed off to background as RUNNING),
+// proving its shell process was spawned before a subsequent PreToolUse opens.
+func (store *nativeEvidenceStore) agyStepSettled(s *nativeSession, oldTool *nativeTool, transcriptPath string, uid uint32) bool {
+	if oldTool == nil || oldTool.event.Step == nil || s.agyFile == nil {
+		return false
+	}
+	oldStep := *oldTool.event.Step
+	rel := filepath.Join(s.id, ".system_generated", "logs", "transcript_full.jsonl")
+	if filepath.Join(store.root.Name(), rel) != transcriptPath {
+		return false
+	}
+	for parent := rel; parent != "."; parent = filepath.Dir(parent) {
+		info, err := store.root.Lstat(parent)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
 			return false
 		}
 	}
-	return true
+	f, err := store.root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || !os.SameFile(info, s.agyFile) || info.Size() <= oldTool.source.turnOffset {
+		return false
+	}
+	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Uid != uid || stat.Nlink != 1 {
+		return false
+	}
+	start := oldTool.source.turnOffset
+	if start < s.agyOffset || start >= info.Size() {
+		return false
+	}
+	scanner := newSessionScanner(io.NewSectionReader(f, start, info.Size()-start))
+	for scanner.Scan() {
+		var row agyTranscriptRow
+		if json.Unmarshal(scanner.Bytes(), &row) != nil || row.Index == nil {
+			return false
+		}
+		if *row.Index < oldStep {
+			continue
+		}
+		if *row.Index > oldStep {
+			return false
+		}
+		if row.Type == "GENERIC" && row.Source == "MODEL" && row.Status == "DONE" {
+			return true
+		}
+		return agyBackgroundMarker(s.id, oldStep, row)
+	}
+	return false
 }
 
 // Hash exactly the bytes seen by the parser. The bound invocation may gain
@@ -521,7 +631,7 @@ func (s *nativeTranscript) close() {
 	}
 }
 
-func (store *nativeEvidenceStore) captureAgyHistory(s *nativeSession, tool *nativeTool, id string, uid uint32) (nativeTranscript, error) {
+func (store *nativeEvidenceStore) captureAgyHistory(s *nativeSession, tool *nativeTool, id string, uid uint32, background *agyBackgroundCheck) (nativeTranscript, error) {
 	f, err := privateHistoryFile()
 	if err != nil {
 		return nativeTranscript{}, err
@@ -534,8 +644,8 @@ func (store *nativeEvidenceStore) captureAgyHistory(s *nativeSession, tool *nati
 	}()
 	writer := bufio.NewWriter(f)
 	projection := agyProjection{session: s, history: newHistoryEncoder("agy", id, tool.event, writer)}
-	_, _, step, err := store.readTurn(s, tool.event, uid, nativeTurnRead{prior: &tool.source, projection: &projection})
-	if err != nil || step != tool.step {
+	_, _, step, err := store.readTurn(s, tool.event, uid, nativeTurnRead{prior: &tool.source, projection: &projection, background: background})
+	if err != nil || step != tool.step || (background != nil && !background.running) {
 		return nativeTranscript{}, errHistory
 	}
 	if err := writer.Flush(); err != nil {

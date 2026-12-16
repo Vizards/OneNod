@@ -35,6 +35,7 @@ type nativeSession struct {
 	agyOffset      int64
 	agyFirst       int
 	agyStoppedAt   uint64
+	agyBackground  *agyBackgroundTool
 	receipts       *os.File
 	receiptBytes   int64
 	agyCalls       map[int]*agyCallReceipt
@@ -58,12 +59,18 @@ type nativeAnchor struct {
 	prompt     [sha256.Size]byte
 	file       os.FileInfo
 }
+type agyBackgroundTool struct {
+	id        string
+	tool      *nativeTool
+	execution *processIdentity
+}
 type nativeTool struct {
-	snapshot nativeTranscript
-	source   nativeFilePrefix
-	event    nativeApprovalContext
-	opened   time.Time
-	step     int
+	snapshot  nativeTranscript
+	source    nativeFilePrefix
+	event     nativeApprovalContext
+	opened    time.Time
+	step      int
+	execution *processIdentity
 }
 
 // The binding covers the original file bytes, including fields omitted from model evidence.
@@ -327,10 +334,14 @@ func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, p
 		if !s.observeAgyCall(event) {
 			s.generation++
 			clear(s.active)
+			s.agyBackground = nil
 			s.activeTurn = false
 			return responseWithError(r, "agy-call-unverified")
 		}
 		if c.ToolName != store.shellTool() {
+			if c.ToolName != "manage_task" {
+				s.agyBackground = nil
+			}
 			r.Accepted = true
 			return r
 		}
@@ -355,6 +366,7 @@ func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, p
 		if err != nil || (s.anchor != nil && (step < s.anchor.step || !os.SameFile(source.file, s.anchor.file) || (step == s.anchor.step && digest != s.anchor.prompt))) {
 			s.generation++
 			clear(s.active)
+			s.agyBackground = nil
 			s.activeTurn = false
 			if s.agyFile == nil {
 				s.closeReceipts()
@@ -373,17 +385,28 @@ func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, p
 		if s.anchor == nil || step != s.anchor.step {
 			s.generation++
 			clear(s.active)
+			s.agyBackground = nil
 			s.anchor = &nativeAnchor{step: step, file: source.file, prompt: digest, prefixHash: source.digest, prefixSize: source.size, turnOffset: source.turnOffset}
 		}
 	case "session-end":
 		s.closeReceipts()
 		s.prompts = nil
 		s.conflict = true
+		s.agyBackground = nil
 		clear(s.active)
 	case "turn-end":
 		s.generation++
 		if store.harness == "agy" && s.activeTurn && c.EventName == "Stop" {
 			s.agyStoppedAt = s.generation
+			if len(s.active) == 1 {
+				for id, tool := range s.active {
+					if tool != nil && tool.event.Step != nil {
+						s.agyBackground = &agyBackgroundTool{id: id, tool: tool, execution: tool.execution}
+					}
+				}
+			} else if len(s.active) > 1 {
+				s.agyBackground = nil
+			}
 		}
 		s.activeTurn = false
 		clear(s.active)
@@ -392,6 +415,19 @@ func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, p
 			return responseWithError(r, store.harness+"-tool-unverified")
 		}
 		s.generation++
+		s.agyBackground = nil
+		if store.harness == "agy" && len(s.active) > 0 && c.Step != nil {
+			// Evict any earlier agy command proven settled (DONE after a dropped
+			// PostToolUse, or RUNNING in background with a process already spawned
+			// before now) so a subsequent foreground command does not false-overlap.
+			now := b.now()
+			for oldID, oldTool := range s.active {
+				if oldTool != nil && oldTool.event.Step != nil && *oldTool.event.Step < *c.Step &&
+					now.After(oldTool.opened) && store.agyStepSettled(s, oldTool, c.TranscriptPath, b.allowedUID) {
+					delete(s.active, oldID)
+				}
+			}
+		}
 		if _, duplicate := s.active[event.ToolID]; duplicate || len(s.active) >= 16 {
 			s.conflict = true
 			return responseWithError(r, store.harness+"-tool-capacity")
@@ -442,6 +478,9 @@ func (b *broker) observeNative(store *nativeEvidenceStore, event harnessEvent, p
 		s.active[event.ToolID] = &nativeTool{snapshot: snapshot, source: *source, event: *c, opened: b.now(), step: step}
 	case "tool-end":
 		delete(s.active, event.ToolID)
+		if s.agyBackground != nil && s.agyBackground.id == event.ToolID {
+			s.agyBackground = nil
+		}
 	default:
 		return responseWithError(r, "unsupported-native-event")
 	}
@@ -462,23 +501,54 @@ func (b *broker) admitNative(store *nativeEvidenceStore, peer processChain, nonc
 	verified := matched && verifiedNativeRuntime(store.harness, runtime, rule.cdhash)
 	key := rawProcessRef(runtime)
 	s := store.sessions[key]
-	if s == nil || s.conflict || len(s.active) != 1 {
+	if s == nil || s.conflict {
 		return responseWithError(r, store.harness+"-tool-binding-missing")
 	}
 	var id string
 	var tool *nativeTool
-	for id, tool = range s.active {
+	var bg *agyBackgroundTool
+	if len(s.active) == 1 {
+		for id, tool = range s.active {
+		}
+	} else if store.harness == "agy" && len(s.active) == 0 && s.agyBackground != nil {
+		bg = s.agyBackground
+		id, tool = bg.id, bg.tool
+	} else {
+		return responseWithError(r, store.harness+"-tool-binding-missing")
+	}
+	maxAge := 5 * time.Minute
+	if bg != nil {
+		maxAge = 15 * time.Minute
 	}
 	born := time.Unix(int64(execution.StartSeconds), int64(execution.StartMicroseconds)*1000)
-	if tool == nil || execution.ParentPID != runtime.PID || born.Before(tool.opened.Truncate(time.Microsecond)) || b.now().Sub(tool.opened) > 5*time.Minute {
+	if tool == nil || execution.ParentPID != runtime.PID || born.Before(tool.opened.Truncate(time.Microsecond)) || b.now().Sub(tool.opened) > maxAge {
 		return responseWithError(r, store.harness+"-execution-unverified")
+	}
+	if bg != nil {
+		if bg.tool.event.Step == nil || (bg.execution != nil && rawProcessRef(execution) != rawProcessRef(*bg.execution)) || !verifyProcessAncestry(peer.Nodes[:idx+1]) {
+			return responseWithError(r, "agy-execution-unverified")
+		}
 	}
 	var snapshot nativeTranscript
 	if store.harness == "agy" {
+		var bgCheck *agyBackgroundCheck
+		if bg != nil {
+			bgCheck = &agyBackgroundCheck{session: s.id, step: *tool.event.Step, allowStatusPoll: true}
+		}
 		var err error
-		snapshot, err = store.captureAgyHistory(s, tool, id, b.allowedUID)
+		snapshot, err = store.captureAgyHistory(s, tool, id, b.allowedUID, bgCheck)
 		if err != nil {
+			if bg != nil {
+				return responseWithError(r, "agy-tool-binding-missing")
+			}
 			return responseWithError(r, "agy-history-unavailable")
+		}
+		execCopy := execution
+		if tool.execution == nil {
+			tool.execution = &execCopy
+		}
+		if bg != nil && bg.execution == nil {
+			bg.execution = &execCopy
 		}
 	} else if store.harness == "claude" {
 		raw, _, step, err := store.readTurn(s, tool.event, b.allowedUID, nativeTurnRead{prior: &tool.source})
@@ -531,13 +601,16 @@ func (b *broker) admitNative(store *nativeEvidenceStore, peer processChain, nonc
 	r.decisionCWD = tool.event.CWD
 	r.approvalSource = &approvalSource{snapshot: snapshot, reviewOnly: !verified, stillBound: func() bool {
 		if store.sessions[key] != s || s.conflict ||
-			!b.processAlive(peer.Nodes[0]) || !b.processAlive(execution) || !b.processAlive(runtime) || b.now().Sub(tool.opened) > 5*time.Minute {
+			!b.processAlive(peer.Nodes[0]) || !b.processAlive(execution) || !b.processAlive(runtime) || b.now().Sub(tool.opened) > maxAge {
 			return false
 		}
 		if verified && !verifiedNativeRuntime(store.harness, runtime, rule.cdhash) {
 			return false
 		}
 		if store.harness == "agy" {
+			if bg != nil {
+				return store.recheckAgyBackground(s, bg, peer.Nodes[:idx+1], b.allowedUID)
+			}
 			return store.recheckAgyCommand(s, id, tool, generation, callCount, peer.Nodes[:idx+1], b.allowedUID)
 		}
 		if s.generation != generation || s.active[id] != tool {
