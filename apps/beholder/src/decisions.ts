@@ -201,12 +201,21 @@ export function buildChatCompletionPayload(
     tool_choice: "auto",
   };
   const lowerModel = model.toLowerCase();
-  const lowerEndpoint = endpoint.toLowerCase();
-  if (lowerModel.includes("deepseek") || lowerEndpoint.includes("deepseek")) {
+  let host = "";
+  try {
+    host = new URL(endpoint).hostname.toLowerCase();
+  } catch {
+    host = "";
+  }
+  if (
+    lowerModel.includes("deepseek") ||
+    host === "api.deepseek.com" ||
+    host.endsWith(".deepseek.com")
+  ) {
     payload.thinking = { type: "disabled" };
   } else if (
     (lowerModel.startsWith("gpt-5") || lowerModel.startsWith("gpt-6")) &&
-    lowerEndpoint.includes("api.openai.com")
+    host === "api.openai.com"
   ) {
     // OpenAI GPT-5/6 models require reasoning_effort="none" when combining
     // Chat Completions with function tools.
