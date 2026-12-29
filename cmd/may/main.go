@@ -422,6 +422,7 @@ var commandHelp = map[string]string{
 	"item create":                      itemCreateUsage,
 	"item patch":                       itemPatchUsage,
 	"operator":                         operatorUsage,
+	"operator beholder":                "usage: may operator beholder <enable|configure|status|rollback>",
 	"operator init":                    "usage: may operator init [--channel stable|beta|alpha | --version X.Y.Z[-alpha.N|-beta.N]]",
 	"operator revoke-cloudflare":       "usage: may operator revoke-cloudflare",
 	"operator update":                  operatorUpdateUsage,

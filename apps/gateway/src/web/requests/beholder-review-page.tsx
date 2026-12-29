@@ -91,7 +91,12 @@ function TraceSection({ trace, loading, error, retry }: {
         <h2 id="decision-review-title" className="text-lg font-semibold">Decision review</h2>
         {trace ? <span className="text-xs text-secondary">Available until {formatDateTime(trace.expires_at)}</span> : null}
       </div>
-      {trace ? <p className="mt-1 text-xs text-secondary">Model requested: {trace.requested_model}</p> : null}
+      {trace ? (
+        <p className="mt-1 text-xs text-secondary">
+          Model requested: {trace.requested_model}
+          {trace.protocol ? ` · Protocol: ${trace.protocol}` : ""}
+        </p>
+      ) : null}
       {loading ? <p className="mt-3 text-sm text-secondary">Loading review…</p> : null}
       {error ? <div className="mt-3"><InlineError message={toErrorMessage(error)} onRetry={retry} /></div> : null}
       {trace === null ? (
@@ -123,10 +128,13 @@ function ReviewEvents({ trace }: { trace: BeholderTrace }) {
           );
         }
         if (event.kind === "assistant") {
-          round += 1;
+          const isPrefetch = value.prefetch === true;
+          if (!isPrefetch) round += 1;
           const message = asRecord(value.message);
           if (!message) return null;
           const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+          const scores = asRecord(value.decision_scores);
+          const threshold = asRecord(value.threshold);
           const toolResults = new Map<string, unknown>();
           for (let i = index + 1; i < trace.events.length; i++) {
             const next = trace.events[i]!;
@@ -138,8 +146,28 @@ function ReviewEvents({ trace }: { trace: BeholderTrace }) {
           }
           return (
             <div key={index} className="rounded-card border border-subtle bg-surface p-4">
-              <h3 className="text-sm font-semibold">Step {round}</h3>
+              <h3 className="text-sm font-semibold">{isPrefetch ? "Context prefetch" : `Step ${round}`}</h3>
               {typeof value.response_model === "string" ? <p className="mt-1 text-xs text-secondary">Provider response model: {value.response_model}</p> : null}
+              {scores ? (
+                <div className="mt-3 rounded-control border border-subtle p-3 text-sm">
+                  <p className="text-xs font-medium text-secondary">
+                    Decision predicates
+                    {typeof threshold?.label === "string" && typeof threshold?.value === "number"
+                      ? ` · Threshold: ${threshold.label} (${threshold.value.toFixed(2)})`
+                      : ""}
+                  </p>
+                  <dl className="mt-2 grid gap-1 text-xs">
+                    {Object.entries(scores).map(([name, score]) => (
+                      <div key={name} className="flex items-center justify-between gap-2">
+                        <dt className="text-secondary">{name}</dt>
+                        <dd className="font-mono font-medium">
+                          {typeof score === "number" ? score.toFixed(2) : String(score)}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                </div>
+              ) : null}
               {calls.map((call, callIndex) => {
                 const item = asRecord(call);
                 const fn = asRecord(item?.function);

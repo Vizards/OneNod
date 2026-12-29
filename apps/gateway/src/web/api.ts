@@ -278,6 +278,7 @@ export interface BeholderTrace {
   evidence_id: string;
   variant: "primary";
   requested_model: string;
+  protocol?: string;
   phase: "processing" | "waiting" | "finished";
   created_at: string;
   expires_at: string;

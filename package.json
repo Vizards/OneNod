@@ -19,7 +19,7 @@
     "lint": "oxlint apps packages scripts --deny-warnings",
     "release:alpha": "node scripts/release/request-candidate.mjs alpha",
     "release:beta": "node scripts/release/request-candidate.mjs beta",
-    "test": "pnpm build:protocol && pnpm --filter @onenod/protocol test && pnpm --filter @onenod/gateway test && pnpm --filter @onenod/executor test",
+    "test": "pnpm build:protocol && pnpm --filter @onenod/protocol test && pnpm --filter @onenod/gateway test && pnpm --filter @onenod/executor test && pnpm --filter @onenod/beholder test",
     "typecheck": "pnpm build:protocol && pnpm --filter @onenod/gateway typecheck && pnpm --filter @onenod/executor typecheck && pnpm --filter @onenod/beholder typecheck"
   },
   "devDependencies": {

@@ -8,7 +8,9 @@
   "rules": [{ "type": "Text", "globs": ["**/*.txt"], "fallthrough": true }],
   "vars": {
     "BEHOLDER_PROVIDER_URL": "CONFIGURE_IN_TARGET",
-    "BEHOLDER_MODEL": "CONFIGURE_IN_TARGET"
+    "BEHOLDER_MODEL": "CONFIGURE_IN_TARGET",
+    "BEHOLDER_PROTOCOL": "auto",
+    "BEHOLDER_DECISION_THRESHOLD": "balanced"
   },
   "durable_objects": {
     "bindings": [{ "name": "DECISIONS", "class_name": "BeholderDecision" }]

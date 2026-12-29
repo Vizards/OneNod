@@ -17,17 +17,19 @@ import (
 
 func runOperatorBeholder(args []string, deps dependencies) error {
 	if len(args) != 1 {
-		return errors.New("usage: may operator beholder <enable|status|rollback>")
+		return errors.New("usage: may operator beholder <enable|configure|status|rollback>")
 	}
 	switch args[0] {
 	case "enable":
 		return enableOperatorBeholder(deps)
+	case "configure":
+		return configureOperatorBeholder(deps)
 	case "status":
 		return showOperatorBeholderStatus(deps)
 	case "rollback":
 		return rollbackOperatorBeholder(deps)
 	default:
-		return errors.New("usage: may operator beholder <enable|status|rollback>")
+		return errors.New("usage: may operator beholder <enable|configure|status|rollback>")
 	}
 }
 
@@ -158,12 +160,24 @@ func enableOperatorBeholder(deps dependencies) error {
 	if err != nil || !validBeholderModel(model) {
 		return errors.New("model alias is invalid")
 	}
+	protocol, err := console.readValue("Protocol (auto|openai-decisions|gemini-decisions|jev-decisions|chat-completions)", "auto")
+	if err != nil || !validBeholderProtocol(protocol) {
+		return errors.New("model protocol is invalid")
+	}
+	protocol = normalizedBeholderProtocol(protocol)
+	threshold, err := console.readValue("Decision threshold (strict|balanced|fast|0.50-0.99)", "balanced")
+	if err != nil || !validBeholderDecisionThreshold(threshold) {
+		return errors.New("decision threshold is invalid")
+	}
+	threshold = normalizedBeholderDecisionThreshold(threshold)
 	deploymentID, err := newDeploymentID()
 	if err != nil {
 		return err
 	}
 	worker := "onenod-beholder-" + deploymentID
-	selected := &operatorBeholderReceipt{Worker: worker, ProviderURL: providerURL, Model: model}
+	selected := &operatorBeholderReceipt{
+		Worker: worker, ProviderURL: providerURL, Model: model, Protocol: protocol, Threshold: threshold,
+	}
 	material := &productionInitializationMaterial{
 		AccountID: receipt.AccountID, AccountSubdomain: receipt.AccountSubdomain,
 		ExecutorName: receipt.ExecutorWorker, ExecutorLocation: receipt.ExecutorLocation, GatewayName: receipt.GatewayWorker,
@@ -188,7 +202,7 @@ func enableOperatorBeholder(deps dependencies) error {
 	fmt.Fprintln(console.stdout, "\nBeholder deployment plan")
 	fmt.Fprintf(console.stdout, "  Cloudflare account: %s (%s)\n  Worker: %s (private)\n", selection.Account.Name, receipt.AccountID, worker)
 	fmt.Fprintf(console.stdout, "  Gateway: %s at %s, baseline %s\n", receipt.GatewayWorker, receipt.Origin, gatewayBefore)
-	fmt.Fprintf(console.stdout, "  Release: %s, source %s\n  Provider: %s\n  Model: %s\n", receipt.ReleaseVersion, receipt.SourceCommit, providerURL, model)
+	fmt.Fprintf(console.stdout, "  Release: %s, source %s\n  Provider: %s\n  Model: %s\n  Protocol: %s\n  Decision threshold: %s\n", receipt.ReleaseVersion, receipt.SourceCommit, providerURL, model, protocol, threshold)
 	fmt.Fprintln(console.stdout, "  Model-selected task context is sent to this Worker and provider; review events are encrypted for seven days.")
 	fmt.Fprintln(console.stdout, "  The human will enter the provider key directly into Wrangler. A fresh trace key is generated locally and sent to Cloudflare.")
 	fmt.Fprintln(console.stdout, "  Rollback restores the exact prior Gateway version and retains the private Worker and its data.")

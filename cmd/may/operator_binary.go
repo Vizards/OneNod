@@ -32,7 +32,7 @@ const (
 	initializerReexecIdentity     = "ONENOD_INIT_REEXEC_IDENTITY"
 	operatorUpdateReexecIdentity  = "ONENOD_UPDATE_REEXEC_IDENTITY"
 	operatorUpdateUsage           = "usage: may operator update [--channel stable|beta|alpha | --version X.Y.Z[-alpha.N|-beta.N]] [--executor-location us --acknowledge-executor-journal-boundary]"
-	operatorUsage                 = "usage: may operator init [--channel stable|beta|alpha | --version X.Y.Z[-alpha.N|-beta.N]] | may operator update [--channel stable|beta|alpha | --version X.Y.Z[-alpha.N|-beta.N]] [--executor-location us --acknowledge-executor-journal-boundary] | may operator beholder <enable|status|rollback> | may operator revoke-cloudflare"
+	operatorUsage                 = "usage: may operator init [--channel stable|beta|alpha | --version X.Y.Z[-alpha.N|-beta.N]] | may operator update [--channel stable|beta|alpha | --version X.Y.Z[-alpha.N|-beta.N]] [--executor-location us --acknowledge-executor-journal-boundary] | may operator beholder <enable|configure|status|rollback> | may operator revoke-cloudflare"
 )
 
 var workerVersionIDPattern = regexp.MustCompile(`(?i)Worker Version ID:\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`)
@@ -70,6 +70,8 @@ type operatorBeholderReceipt struct {
 	VersionID   string `json:"version_id"`
 	ProviderURL string `json:"provider_url"`
 	Model       string `json:"model"`
+	Protocol    string `json:"protocol,omitempty"`
+	Threshold   string `json:"threshold,omitempty"`
 }
 
 type operatorUpdateTransaction struct {
