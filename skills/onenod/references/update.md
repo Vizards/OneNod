@@ -149,11 +149,19 @@ hint alone is best effort; the US jurisdiction is the placement boundary.
 
 After the Gateway, Executor, PWA and this Mac are on the same verified Release,
 the human can run `may operator beholder enable` in a local terminal. The plan
-shows the account, private Worker, Gateway, Release, provider endpoint and model.
-The human confirms that task context may be sent to the selected provider and
-enters the provider key directly in Wrangler's hidden prompt. A separate
-32-byte trace encryption key is generated locally. The Agent must not enter the
-provider key or answer this deployment confirmation.
+shows the account, private Worker, Gateway, Release, provider endpoint, model,
+protocol (`auto`, `openai-decisions`, `gemini-decisions`, `jev-decisions`, or
+`chat-completions`), and decision threshold (`strict`, `balanced`, `fast`, or
+`0.50`–`0.99`). The human confirms that task context may be sent to the selected
+provider and enters the provider key directly in Wrangler's hidden prompt. A
+separate 32-byte trace encryption key is generated locally. The Agent must not
+enter the provider key or answer this deployment confirmation.
+
+After Beholder is enabled, the human can run `may operator beholder configure`
+in a local terminal to update the provider endpoint, model, protocol, decision
+threshold, and optionally rotate `BEHOLDER_PROVIDER_KEY` in Wrangler without
+recreating the Worker or Gateway binding. The Agent must not enter the provider
+key or answer this configuration confirmation.
 
 `may operator beholder status` reads the non-secret transaction status. If the
 initial enable was interrupted, do not repeat secret writes or raw Wrangler

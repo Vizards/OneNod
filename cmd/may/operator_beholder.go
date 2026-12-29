@@ -6,12 +6,16 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
+
+var beholderThresholdDecimalPattern = regexp.MustCompile(`^0\.\d{1,4}$`)
 
 type operatorBeholderTransaction struct {
 	SchemaVersion  int    `json:"schema_version"`
@@ -99,8 +103,7 @@ func ensureNoPendingBeholderTransaction(receipt *operatorDeploymentReceipt) erro
 		return err
 	}
 	if transaction.Outcome == "complete" {
-		if receipt == nil || receipt.Beholder == nil || receipt.Beholder.Worker != transaction.Worker ||
-			receipt.Beholder.ProviderURL != transaction.ProviderURL || receipt.Beholder.Model != transaction.Model {
+		if receipt == nil || receipt.Beholder == nil || receipt.Beholder.Worker != transaction.Worker {
 			return errors.New("completed Beholder transaction differs from the deployment receipt")
 		}
 		return nil
@@ -138,6 +141,47 @@ func validBeholderModel(value string) bool {
 		strings.TrimSpace(value) == value && !strings.ContainsAny(value, "\x00\r\n")
 }
 
+func validBeholderProtocol(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "auto", "openai-decisions", "gemini-decisions", "jev-decisions", "chat-completions":
+		return strings.TrimSpace(value) == value
+	default:
+		return false
+	}
+}
+
+func normalizedBeholderProtocol(value string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(value))
+	if trimmed == "" {
+		return "auto"
+	}
+	return trimmed
+}
+
+func validBeholderDecisionThreshold(value string) bool {
+	if strings.TrimSpace(value) != value {
+		return false
+	}
+	lower := strings.ToLower(value)
+	switch lower {
+	case "", "strict", "balanced", "fast":
+		return true
+	}
+	if !beholderThresholdDecimalPattern.MatchString(lower) {
+		return false
+	}
+	parsed, err := strconv.ParseFloat(lower, 64)
+	return err == nil && parsed >= 0.5 && parsed <= 0.99
+}
+
+func normalizedBeholderDecisionThreshold(value string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(value))
+	if trimmed == "" {
+		return "balanced"
+	}
+	return trimmed
+}
+
 func bundleBeholderConfig(bundle *stagedDeploymentBundle) string {
 	if bundle == nil || !bundle.Beholder {
 		return ""
@@ -153,7 +197,8 @@ func renderBeholderDeploymentConfig(bundle *stagedDeploymentBundle, material *pr
 	if !workerNamePattern.MatchString(selected.Worker) || len(selected.Worker) > 63 ||
 		selected.Worker == material.GatewayName || selected.Worker == material.ExecutorName ||
 		!cloudflareAccountIDPattern.MatchString(material.AccountID) ||
-		!validBeholderProviderURL(selected.ProviderURL) || !validBeholderModel(selected.Model) {
+		!validBeholderProviderURL(selected.ProviderURL) || !validBeholderModel(selected.Model) ||
+		!validBeholderProtocol(selected.Protocol) || !validBeholderDecisionThreshold(selected.Threshold) {
 		return errors.New("Beholder deployment configuration is invalid")
 	}
 	workerPath := bundleBeholderConfig(bundle)
@@ -167,11 +212,17 @@ func renderBeholderDeploymentConfig(bundle *stagedDeploymentBundle, material *pr
 		return errors.New("verified Beholder Worker template is invalid")
 	}
 	var vars map[string]string
-	if json.Unmarshal(worker["vars"], &vars) != nil || len(vars) != 2 ||
-		vars["BEHOLDER_PROVIDER_URL"] != "__BEHOLDER_PROVIDER_URL__" || vars["BEHOLDER_MODEL"] != "__BEHOLDER_MODEL__" {
+	if json.Unmarshal(worker["vars"], &vars) != nil || len(vars) != 4 ||
+		vars["BEHOLDER_PROVIDER_URL"] != "__BEHOLDER_PROVIDER_URL__" ||
+		vars["BEHOLDER_MODEL"] != "__BEHOLDER_MODEL__" ||
+		vars["BEHOLDER_PROTOCOL"] != "__BEHOLDER_PROTOCOL__" ||
+		vars["BEHOLDER_DECISION_THRESHOLD"] != "__BEHOLDER_DECISION_THRESHOLD__" {
 		return errors.New("verified Beholder Worker variables are invalid")
 	}
-	vars["BEHOLDER_PROVIDER_URL"], vars["BEHOLDER_MODEL"] = selected.ProviderURL, selected.Model
+	vars["BEHOLDER_PROVIDER_URL"] = selected.ProviderURL
+	vars["BEHOLDER_MODEL"] = selected.Model
+	vars["BEHOLDER_PROTOCOL"] = normalizedBeholderProtocol(selected.Protocol)
+	vars["BEHOLDER_DECISION_THRESHOLD"] = normalizedBeholderDecisionThreshold(selected.Threshold)
 	worker["name"], _ = json.Marshal(selected.Worker)
 	worker["account_id"], _ = json.Marshal(material.AccountID)
 	worker["vars"], _ = json.Marshal(vars)
@@ -286,9 +337,11 @@ func inspectBeholderWorkerConfiguration(wrangler, profile, config, version strin
 		return errors.New("Beholder Worker version metadata is invalid")
 	}
 	seen := map[string]bool{}
+	expectedProtocol := normalizedBeholderProtocol(selected.Protocol)
+	expectedThreshold := normalizedBeholderDecisionThreshold(selected.Threshold)
 	for _, binding := range view.Resources.Bindings {
 		switch binding.Name {
-		case "DECISIONS", "BEHOLDER_PROVIDER_URL", "BEHOLDER_MODEL":
+		case "DECISIONS", "BEHOLDER_PROVIDER_URL", "BEHOLDER_MODEL", "BEHOLDER_PROTOCOL", "BEHOLDER_DECISION_THRESHOLD":
 			if seen[binding.Name] {
 				return errors.New("Beholder Worker has a duplicate configuration binding")
 			}
@@ -306,10 +359,19 @@ func inspectBeholderWorkerConfiguration(wrangler, profile, config, version strin
 				if binding.Type != "plain_text" || binding.Text != selected.Model {
 					return errors.New("Beholder Worker model differs from the confirmed plan")
 				}
+			case "BEHOLDER_PROTOCOL":
+				if binding.Type != "plain_text" || binding.Text != expectedProtocol {
+					return errors.New("Beholder Worker protocol differs from the confirmed plan")
+				}
+			case "BEHOLDER_DECISION_THRESHOLD":
+				if binding.Type != "plain_text" || binding.Text != expectedThreshold {
+					return errors.New("Beholder Worker decision threshold differs from the confirmed plan")
+				}
 			}
 		}
 	}
-	if !seen["DECISIONS"] || !seen["BEHOLDER_PROVIDER_URL"] || !seen["BEHOLDER_MODEL"] {
+	if !seen["DECISIONS"] || !seen["BEHOLDER_PROVIDER_URL"] || !seen["BEHOLDER_MODEL"] ||
+		!seen["BEHOLDER_PROTOCOL"] || !seen["BEHOLDER_DECISION_THRESHOLD"] {
 		return errors.New("Beholder Worker configuration bindings are incomplete")
 	}
 	return nil

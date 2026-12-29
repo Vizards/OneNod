@@ -2,6 +2,19 @@ import { DurableObject } from "cloudflare:workers";
 
 import policy from "../../../cmd/beholder-gatekeeper/retrieval-policy.txt";
 import tools from "../../../cmd/beholder-gatekeeper/internal/retrieval/tools.json";
+import {
+  buildChatCompletionPayload,
+  buildDecisionProviderRequest,
+  DECISION_POLICY_HEADER,
+  DECISION_PREFETCH_CALLS,
+  evaluateDecisionScores,
+  isDecisionsProtocol,
+  parseDecisionProviderResponse,
+  projectDecisionEvidence,
+  resolveDecisionThreshold,
+  resolveProtocol,
+  type BeholderProtocol,
+} from "./decisions";
 
 const MAX_ROUNDS = 24;
 const MAX_CALLS = 32;
@@ -29,6 +42,9 @@ interface DecisionState {
   requesterDeviceId: string;
   variant: Variant;
   requestedModel: string;
+  protocol?: BeholderProtocol;
+  thresholdLabel?: string;
+  thresholdValue?: number;
   endpointHash: string;
   capabilityHash: string;
   phase: Phase;
@@ -112,9 +128,17 @@ export class BeholderDecision extends DurableObject<BeholderEnv> {
     await this.traceKey();
     const capability = base64url(crypto.getRandomValues(new Uint8Array(32)));
     const now = Date.now();
+    const endpoint = validEndpoint(this.env.BEHOLDER_PROVIDER_URL);
+    const resolvedProtocol = endpoint ? resolveProtocol(this.env.BEHOLDER_PROTOCOL, endpoint) : undefined;
+    const resolvedThreshold = resolveDecisionThreshold(this.env.BEHOLDER_DECISION_THRESHOLD);
+    const protocol: BeholderProtocol = resolvedProtocol ?? "chat-completions";
+    const threshold = resolvedThreshold ?? { label: "balanced", value: 0.75 };
     const state: DecisionState = {
       schema: 1, evidenceId, requesterDeviceId: requester, variant: "primary",
       requestedModel: this.env.BEHOLDER_MODEL,
+      protocol,
+      thresholdLabel: threshold.label,
+      thresholdValue: threshold.value,
       endpointHash: await digest(this.env.BEHOLDER_PROVIDER_URL),
       capabilityHash: await digest(capability), phase: "processing",
       createdAt: now, deadline: now + budget, round: 0, eventCount: 0,
@@ -122,8 +146,49 @@ export class BeholderDecision extends DurableObject<BeholderEnv> {
     };
     await this.ctx.storage.put("state", state);
     await this.ctx.storage.setAlarm(now + TRACE_RETENTION_MS);
-    await this.append(state, { kind: "initial", value: { input, policy } });
-    const result = await this.callModel(state);
+    await this.append(state, {
+      kind: "initial",
+      value: {
+        input,
+        policy: isDecisionsProtocol(protocol) ? DECISION_POLICY_HEADER : policy,
+        protocol,
+        ...(isDecisionsProtocol(protocol) ? { threshold } : {}),
+      },
+    });
+    if (!resolvedProtocol || !resolvedThreshold || !endpoint || !this.hasValidProviderConfig()) {
+      const result: DecisionResult = {
+        decision: "escalate",
+        reason: "The model service is not configured.",
+        error_code: "model-not-configured",
+        model_called: false,
+        model_used: false,
+        model_rounds: 0,
+      };
+      await this.complete(state, result);
+      return json({ phase: "finished", result, capability });
+    }
+    if (isDecisionsProtocol(protocol)) {
+      const calls: ToolCall[] = DECISION_PREFETCH_CALLS.map((call) => ({
+        id: call.id,
+        type: "function",
+        function: { name: call.function.name, arguments: call.function.arguments },
+      }));
+      await this.append(state, {
+        kind: "assistant",
+        value: {
+          prefetch: true,
+          protocol,
+          message: { role: "assistant", content: null, tool_calls: calls },
+        },
+      });
+      state.round = 1;
+      state.pending = calls;
+      state.seenCallIds = calls.map((call) => call.id);
+      state.phase = "waiting";
+      await this.ctx.storage.put("state", state);
+      return json({ phase: "tools", round: 1, calls, capability });
+    }
+    const result = await this.callChatModel(state);
     return json({ ...result, capability });
   }
 
@@ -154,10 +219,141 @@ export class BeholderDecision extends DurableObject<BeholderEnv> {
     await this.ctx.storage.put("state", state);
     for (const output of outputs) await this.append(state, { kind: "tool", value: output });
     state.pending = [];
-    return json(await this.callModel(state));
+    const protocol = state.protocol ?? "chat-completions";
+    if (isDecisionsProtocol(protocol)) {
+      return json(await this.callDecisionsModel(state, protocol, outputs));
+    }
+    return json(await this.callChatModel(state));
   }
 
-  private async callModel(state: DecisionState): Promise<RecordValue> {
+  private hasValidProviderConfig(): boolean {
+    return Boolean(
+      this.env.BEHOLDER_PROVIDER_KEY &&
+      !["\r", "\n", "\0"].some((character) => this.env.BEHOLDER_PROVIDER_KEY.includes(character)) &&
+      this.env.BEHOLDER_MODEL &&
+      this.env.BEHOLDER_MODEL.length <= 256,
+    );
+  }
+
+  private async callDecisionsModel(
+    state: DecisionState,
+    protocol: Exclude<BeholderProtocol, "chat-completions">,
+    outputs: Array<{ tool_call_id: string; content: string }>,
+  ): Promise<RecordValue> {
+    const finish = async (code: string, reason: string): Promise<RecordValue> => {
+      const result: DecisionResult = {
+        decision: "escalate", reason, error_code: code,
+        model_called: state.modelCalled, model_used: false, model_rounds: state.round,
+      };
+      await this.complete(state, result);
+      return { phase: "finished", result };
+    };
+    if (Date.now() >= state.deadline) return finish("model-timeout", "The model decision exceeded its time budget.");
+    const endpoint = validEndpoint(this.env.BEHOLDER_PROVIDER_URL);
+    const currentProtocol = endpoint ? resolveProtocol(this.env.BEHOLDER_PROTOCOL, endpoint) : undefined;
+    const currentThreshold = resolveDecisionThreshold(this.env.BEHOLDER_DECISION_THRESHOLD);
+    if (!endpoint || !currentProtocol || !currentThreshold || !this.hasValidProviderConfig()) {
+      return finish("model-not-configured", "The model service is not configured.");
+    }
+    if (state.requestedModel !== this.env.BEHOLDER_MODEL ||
+        state.endpointHash !== await digest(this.env.BEHOLDER_PROVIDER_URL) ||
+        currentProtocol !== protocol ||
+        currentThreshold.label !== (state.thresholdLabel ?? "balanced") ||
+        currentThreshold.value !== (state.thresholdValue ?? 0.75)) {
+      return finish("model-configuration-changed", "The model configuration changed during this review.");
+    }
+    if (!state.readEvidence) {
+      return finish("model-retrieval-unused", "The model did not successfully read context.");
+    }
+    const events = await this.events(state);
+    const initial = record(events.find((event) => event.kind === "initial")?.value);
+    if (!initial || typeof initial.input !== "string") {
+      return finish("decision-context-unavailable", "The review context is unavailable.");
+    }
+    const { text } = projectDecisionEvidence(outputs, initial.input);
+    const providerRequest = buildDecisionProviderRequest(
+      protocol,
+      endpoint,
+      this.env.BEHOLDER_PROVIDER_KEY,
+      this.env.BEHOLDER_MODEL,
+      text,
+    );
+    if (encoder.encode(providerRequest.body).byteLength > MAX_MODEL_REQUEST) {
+      return finish("model-request-too-large", "The review exceeded the model request size limit.");
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(1, state.deadline - Date.now()));
+    let response: Response;
+    state.modelCalled = true;
+    await this.ctx.storage.put("state", state);
+    try {
+      response = await fetch(endpoint, {
+        method: "POST",
+        redirect: "manual",
+        signal: controller.signal,
+        headers: providerRequest.headers,
+        body: providerRequest.body,
+      });
+    } catch {
+      clearTimeout(timer);
+      return finish(
+        Date.now() >= state.deadline ? "model-timeout" : "model-transport-error",
+        "The model service could not complete the review.",
+      );
+    }
+    if (!response.ok) {
+      clearTimeout(timer);
+      await response.body?.cancel();
+      return finish(`model-http-${response.status}`, "The model service rejected the review request.");
+    }
+    let decoded: unknown;
+    try { decoded = JSON.parse(await readLimited(response, MAX_MODEL_RESPONSE)); } catch {
+      clearTimeout(timer);
+      return Date.now() >= state.deadline
+        ? finish("model-timeout", "The model decision exceeded its time budget.")
+        : finish("model-response-unreadable", "The model response was unavailable or too large.");
+    }
+    clearTimeout(timer);
+    const parsed = parseDecisionProviderResponse(protocol, decoded);
+    if (!parsed) {
+      return finish("model-decision-invalid", "The model did not return valid decision scores.");
+    }
+    const evaluation = evaluateDecisionScores(parsed.scores, currentThreshold);
+    const summaryContent = JSON.stringify({
+      protocol,
+      decision: evaluation.decision,
+      threshold: evaluation.threshold,
+      scores: evaluation.scores,
+      failed_predicates: evaluation.failed_predicates,
+      reason: evaluation.reason,
+    });
+    await this.append(state, {
+      kind: "assistant",
+      value: {
+        protocol,
+        threshold: evaluation.threshold,
+        decision_scores: evaluation.scores,
+        failed_predicates: evaluation.failed_predicates,
+        usage: parsed.usage,
+        ...(parsed.responseModel ? { response_model: parsed.responseModel } : {}),
+        message: { role: "assistant", content: summaryContent },
+      },
+    });
+    if (evaluation.error_code) {
+      return finish(evaluation.error_code, evaluation.reason);
+    }
+    const result: DecisionResult = {
+      decision: evaluation.decision,
+      reason: evaluation.reason,
+      model_called: true,
+      model_used: true,
+      model_rounds: state.round,
+    };
+    await this.complete(state, result);
+    return { phase: "finished", result };
+  }
+
+  private async callChatModel(state: DecisionState): Promise<RecordValue> {
     const finish = async (code: string, reason: string): Promise<RecordValue> => {
       const result: DecisionResult = {
         decision: "escalate", reason, error_code: code,
@@ -169,13 +365,13 @@ export class BeholderDecision extends DurableObject<BeholderEnv> {
     if (Date.now() >= state.deadline) return finish("model-timeout", "The model decision exceeded its time budget.");
     if (state.round >= MAX_ROUNDS) return finish("model-round-budget-exhausted", "The model exceeded its review round limit.");
     const endpoint = validEndpoint(this.env.BEHOLDER_PROVIDER_URL);
-    if (!endpoint || !this.env.BEHOLDER_PROVIDER_KEY ||
-        ["\r", "\n", "\0"].some((character) => this.env.BEHOLDER_PROVIDER_KEY.includes(character)) ||
-        !this.env.BEHOLDER_MODEL || this.env.BEHOLDER_MODEL.length > 256) {
+    const currentProtocol = endpoint ? resolveProtocol(this.env.BEHOLDER_PROTOCOL, endpoint) : undefined;
+    if (!endpoint || !currentProtocol || !this.hasValidProviderConfig()) {
       return finish("model-not-configured", "The model service is not configured.");
     }
     if (state.requestedModel !== this.env.BEHOLDER_MODEL ||
-        state.endpointHash !== await digest(this.env.BEHOLDER_PROVIDER_URL)) {
+        state.endpointHash !== await digest(this.env.BEHOLDER_PROVIDER_URL) ||
+        currentProtocol !== "chat-completions") {
       return finish("model-configuration-changed", "The model configuration changed during this review.");
     }
     const events = await this.events(state);
@@ -195,11 +391,9 @@ export class BeholderDecision extends DurableObject<BeholderEnv> {
         if (value) messages.push({ role: "tool", tool_call_id: value.tool_call_id, content: value.content });
       }
     }
-    const requestBody = JSON.stringify({
-      model: this.env.BEHOLDER_MODEL, messages, stream: false,
-      thinking: { type: "disabled" },
-      response_format: { type: "json_object" }, tools, tool_choice: "auto",
-    });
+    const requestBody = JSON.stringify(
+      buildChatCompletionPayload(this.env.BEHOLDER_MODEL, endpoint, messages, tools),
+    );
     if (encoder.encode(requestBody).byteLength > MAX_MODEL_REQUEST) {
       return finish("model-request-too-large", "The review exceeded the model request size limit.");
     }
@@ -295,6 +489,7 @@ export class BeholderDecision extends DurableObject<BeholderEnv> {
     return json({
       evidence_id: evidenceId, variant, phase: interrupted ? "finished" : state.phase,
       requested_model: state.requestedModel,
+      ...(state.protocol ? { protocol: state.protocol } : {}),
       created_at: new Date(state.createdAt).toISOString(),
       expires_at: new Date(state.createdAt + TRACE_RETENTION_MS).toISOString(),
       events,

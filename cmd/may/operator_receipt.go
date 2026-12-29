@@ -64,7 +64,8 @@ func readOperatorDeploymentReceipt() (*operatorDeploymentReceipt, error) {
 	if receipt.Beholder != nil && (!workerNamePattern.MatchString(receipt.Beholder.Worker) ||
 		len(receipt.Beholder.Worker) > 63 || receipt.Beholder.Worker == receipt.GatewayWorker ||
 		receipt.Beholder.Worker == receipt.ExecutorWorker || !uuidPattern.MatchString(receipt.Beholder.VersionID) ||
-		!validBeholderProviderURL(receipt.Beholder.ProviderURL) || !validBeholderModel(receipt.Beholder.Model)) {
+		!validBeholderProviderURL(receipt.Beholder.ProviderURL) || !validBeholderModel(receipt.Beholder.Model) ||
+		!validBeholderProtocol(receipt.Beholder.Protocol) || !validBeholderDecisionThreshold(receipt.Beholder.Threshold)) {
 		return nil, errors.New("operator Beholder receipt is invalid")
 	}
 	return &receipt, nil
