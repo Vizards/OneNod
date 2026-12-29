@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"testing"
+
+	"github.com/Vizards/OneNod/cmd/beholder-gatekeeper/internal/modelcontract"
 )
 
 func TestModelInputHasExactlyThreeProvenanceDomains(t *testing.T) {
@@ -30,7 +32,7 @@ func TestModelInputHasExactlyThreeProvenanceDomains(t *testing.T) {
 	}
 }
 
-func TestModelInputSeparatesHumanAssistantAndVerifiedFacts(t *testing.T) {
+func TestModelInputSeparatesUserRoleAssistantAndVerifiedFacts(t *testing.T) {
 	pairs := focusedR9CounterexamplePairs()
 	input := pairs[0].challenge
 	encoded, err := json.Marshal(input)
@@ -44,9 +46,9 @@ func TestModelInputSeparatesHumanAssistantAndVerifiedFacts(t *testing.T) {
 	latest := wire.UserMessages.Messages[wire.UserMessages.LatestMessageIndex]
 	if wire.UserMessages.Order != userMessageOrder ||
 		wire.UserMessages.LatestMessageIndex != len(wire.UserMessages.Messages)-1 ||
-		latest.Source != currentUserSource || latest.TrustClass != currentUserTrustClass ||
+		latest.Source != currentUserSource || latest.TrustClass != modelcontract.UserRoleTrustClass ||
 		!latest.IsLatest || latest.Text != input.HumanIntent.CurrentPrompt {
-		t.Fatal("current human message provenance was not explicit")
+		t.Fatal("current message did not declare the harness-reported user role")
 	}
 	assertion := wire.AssistantMessages.RequestRationale
 	if assertion == nil || assertion.TrustClass != requestRationaleTrustClass ||
@@ -131,7 +133,7 @@ func TestModelInputRejectsForgedProvenanceLabels(t *testing.T) {
 	}
 	assistant := wire["assistant_messages"].(map[string]any)
 	rationale := assistant["request_rationale"].(map[string]any)
-	rationale["trust_class"] = "human-authored"
+	rationale["trust_class"] = modelcontract.UserRoleTrustClass
 	tampered, err := json.Marshal(wire)
 	if err != nil {
 		t.Fatal(err)

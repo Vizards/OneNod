@@ -47,11 +47,16 @@ func main() {
 	var gatekeeperSocket, trustedGatekeeperPath, trustedGatekeeperSHA256 string
 	var authorityMode, authorityKeyPath string
 	var scenario, surface, marker, operation, targetKind, targetID string
+	var agyRuntimes []string
+	var agyRoot, claudeRoot string
+	var claudeRuntimes []string
+	var probeRuntimes []string
+	var probeWorker string
 	var maximumConnections int
 	var productionUID int
 	var daemon bool
 	var claimTTL, idleTimeout, bindingTTL, proxyTimeout, gatekeeperTimeout time.Duration
-	flag.StringVar(&mode, "mode", "", "identity, authority-init, serve, hook, or request")
+	flag.StringVar(&mode, "mode", "", "identity, authority-init, serve, hook, request, harness-serve, or harness-probe")
 	flag.StringVar(&socketPath, "socket", "", "absolute private Unix socket path")
 	flag.StringVar(&sessionRoot, "session-root", "", "absolute Codex session root")
 	flag.StringVar(&trustMode, "trust-mode", "fixture", "fixture or production")
@@ -83,6 +88,15 @@ func main() {
 	flag.StringVar(&operation, "operation", "probe.observe", "structured request operation")
 	flag.StringVar(&targetKind, "target-kind", "none", "structured target kind")
 	flag.StringVar(&targetID, "target-id", "", "optional non-secret fixture target id")
+	flag.Func("probe-runtime", "observation fixture runtime as harness=/absolute/executable (repeatable)", func(path string) error {
+		probeRuntimes = append(probeRuntimes, path)
+		return nil
+	})
+	flag.StringVar(&probeWorker, "probe-worker", "", "exact hook executable for the observation fixture")
+	flag.Func("agy-runtime", "agy executable eligible for production signing as CDHash=/absolute/path (repeatable)", func(v string) error { agyRuntimes = append(agyRuntimes, v); return nil })
+	flag.StringVar(&agyRoot, "agy-session-root", "", "absolute native agy brain directory")
+	flag.Func("claude-runtime", "Claude Code executable eligible for production signing as CDHash=/absolute/path (repeatable)", func(v string) error { claudeRuntimes = append(claudeRuntimes, v); return nil })
+	flag.StringVar(&claudeRoot, "claude-session-root", "", "absolute Claude projects directory")
 	flag.Parse()
 
 	if flag.NArg() != 0 || (mode != "identity" && mode != "authority-init" && !filepath.IsAbs(socketPath)) {
@@ -94,6 +108,24 @@ func main() {
 			"schema_version": 1, "component": "beholder-core", "core_version": "e1-core-v30",
 			"product_version": productVersion, "source_commit": sourceCommit, "release_tag": releaseTag,
 		})
+	case "harness-serve":
+		if trustMode != "fixture" || authorityMode != "human-only" || authorityKeyPath != "" || gatekeeperSocket != "" || upstreamAgentPath != "" || proxyRoot != "" {
+			fatal("harness fixture requires observation-only configuration")
+		}
+		if err := serveHarnessFixture(socketPath, probeWorker, probeRuntimes); err != nil {
+			fatal(err.Error())
+		}
+	case "harness-probe":
+		response, err := roundTrip(socketPath, wireRequest{SchemaVersion: protocolSchemaVersion, Kind: "harness-probe"})
+		if err != nil {
+			code := "observation-fixture-unavailable"
+			if errors.Is(err, os.ErrPermission) {
+				code = "observation-socket-permission-denied"
+			}
+			emitWireResponse(wireResponse{SchemaVersion: protocolSchemaVersion, Disposition: "observation-only", ErrorCode: &code})
+			return
+		}
+		emitWireResponse(response)
 	case "authority-init":
 		if authorityMode != "dogfood-v1" || !filepath.IsAbs(authorityKeyPath) {
 			fatal("invalid Beholder authority initialization")
@@ -114,6 +146,26 @@ func main() {
 			fatal("broker initialization failed: " + err.Error())
 		}
 		defer core.close()
+		for _, registration := range []struct {
+			harness, root string
+			pins          []string
+		}{{"agy", agyRoot, agyRuntimes}, {"claude", claudeRoot, claudeRuntimes}} {
+			if registration.root == "" && len(registration.pins) == 0 {
+				continue
+			}
+			store, err := newNativeEvidenceStore(registration.harness, registration.root, registration.pins)
+			if err != nil || !filepath.IsAbs(trustedHookPath) {
+				fatal("invalid " + registration.harness + " evidence configuration")
+			}
+			for _, registered := range core.nativeStores {
+				for path := range store.runtimes {
+					if registered.runtimes[path] != "" {
+						fatal("executable registered for multiple harnesses")
+					}
+				}
+			}
+			core.nativeStores = append(core.nativeStores, store)
+		}
 		core.transportLog = newTransportLog(os.Stderr)
 		defer core.transportLog.close()
 		if trustMode == "production" {

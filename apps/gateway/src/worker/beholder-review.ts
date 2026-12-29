@@ -27,7 +27,6 @@ export class BeholderReview {
     request: Request,
     path: string,
     evidenceId: string,
-    variant: string,
     action: string,
   ): Promise<Response> {
     // Authenticate a bounded, signed digest envelope before accepting the
@@ -60,7 +59,7 @@ export class BeholderReview {
       this.human.assertGatewayUnlocked();
       this.requester.assertRequesterActive(requester.deviceId);
       const response = await this.env.BEHOLDER_SERVICE.fetch(
-        `https://beholder.internal/internal/decisions/${evidenceId}/${variant}/${action}`,
+        `https://beholder.internal/internal/decisions/${evidenceId}/primary/${action}`,
         {
           method: "POST",
           headers: { "content-type": "application/json" },

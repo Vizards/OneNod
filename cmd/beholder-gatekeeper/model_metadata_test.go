@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"sync/atomic"
 	"testing"
 )
 
@@ -42,12 +43,15 @@ func TestProviderModelMetadataDoesNotGateDecisions(t *testing.T) {
 						config = validRetrievalTestConfig()
 						request = retrievalFixtureRequest(t)
 					}
+					var calls atomic.Int32
 					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						calls.Add(1)
 						var input struct {
-							Model    string            `json:"model"`
-							Messages []json.RawMessage `json:"messages"`
+							Thinking struct{ Type string } `json:"thinking"`
+							Model    string                `json:"model"`
+							Messages []json.RawMessage     `json:"messages"`
 						}
-						if err := json.NewDecoder(r.Body).Decode(&input); err != nil || input.Model != config.Model.PrimaryID {
+						if err := json.NewDecoder(r.Body).Decode(&input); err != nil || input.Model != config.Model.PrimaryID || input.Thinking.Type != "disabled" {
 							t.Errorf("configured request model changed: %+v, %v", input, err)
 							w.WriteHeader(http.StatusBadRequest)
 							return
@@ -72,36 +76,42 @@ func TestProviderModelMetadataDoesNotGateDecisions(t *testing.T) {
 					}
 					defer service.close()
 					service.endpoint = server.URL
-					result := service.decide(request)
+					request.Mode = "authoritative"
+					result := decisionOverSocket(t, service, request)
 					service.jobs.Wait()
+					wantCalls := int32(1)
+					if retrieval {
+						wantCalls = 2
+					}
+					if calls.Load() != wantCalls {
+						t.Fatalf("expected %d decision rounds, got %d", wantCalls, calls.Load())
+					}
 					if result.ErrorCode != nil || !result.ModelUsed || result.Decision != decision {
 						t.Fatalf("model metadata changed the decision: %+v", result)
-					}
-					if retrieval && (result.ModelRounds != 2 || result.ToolCalls != 2) {
-						t.Fatalf("model metadata interrupted retrieval: %+v", result)
 					}
 					bundle, err := service.evidence.findBundleLocked(request.RequestID)
 					if err != nil {
 						t.Fatal(err)
 					}
-					for _, variant := range []modelCallVariant{primaryModelVariant, comparisonModelVariant} {
-						encoded, err := os.ReadFile(filepath.Join(bundle, variant.responseFile))
-						var evidence modelResponseEvidence
-						if err != nil || json.Unmarshal(encoded, &evidence) != nil || evidence.ParserError != nil ||
-							!evidence.ModelUsed || evidence.Decision != decision {
-							t.Fatalf("variant decision failed: %s, %+v, %v", variant.name, evidence, err)
-						}
-						var body map[string]json.RawMessage
-						if err := json.Unmarshal(evidence.Body, &body); err != nil {
-							t.Fatal(err)
-						}
-						value, present := body["model"]
-						var actual, expected any
-						_ = json.Unmarshal(value, &actual)
-						_ = json.Unmarshal(metadata.value, &expected)
-						if present != (metadata.value != nil) || !reflect.DeepEqual(actual, expected) {
-							t.Fatalf("provider metadata was changed in evidence: %s, %s", variant.name, value)
-						}
+					encoded, err := os.ReadFile(filepath.Join(bundle, evidenceResponseName))
+					var evidence modelResponseEvidence
+					if err != nil || json.Unmarshal(encoded, &evidence) != nil || evidence.ParserError != nil ||
+						!evidence.ModelUsed || evidence.Decision != decision {
+						t.Fatalf("decision failed: %+v, %v", evidence, err)
+					}
+					if retrieval && (evidence.ModelRounds != 2 || evidence.ToolCalls != 2) {
+						t.Fatalf("unexpected retrieval activity: %d rounds, %d tool calls", evidence.ModelRounds, evidence.ToolCalls)
+					}
+					var body map[string]json.RawMessage
+					if err := json.Unmarshal(evidence.Body, &body); err != nil {
+						t.Fatal(err)
+					}
+					value, present := body["model"]
+					var actual, expected any
+					_ = json.Unmarshal(value, &actual)
+					_ = json.Unmarshal(metadata.value, &expected)
+					if present != (metadata.value != nil) || !reflect.DeepEqual(actual, expected) {
+						t.Fatalf("provider metadata was changed in evidence: %s", value)
 					}
 					if retrieval {
 						if output, err := exec.Command(viewer, "--root", service.evidence.root, "verify", request.RequestID).CombinedOutput(); err != nil {

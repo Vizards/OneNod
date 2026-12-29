@@ -21,7 +21,7 @@ func TestProfileLiveTranscriptContextCollection(t *testing.T) {
 		"elapsed=%s bytes=%d events=%d candidates=%d humans=%d prior_agent=%d current_agent=%d tools=%d",
 		time.Since(started), context.transcriptSnapshot.ScannedBytes,
 		context.transcriptSnapshot.ScannedEvents, context.transcriptSnapshot.ObservedCandidates,
-		len(context.priorHumans), len(context.priorAgentMessages), len(context.currentAgentMessages),
+		len(context.priorUserMessages), len(context.priorAgentMessages), len(context.currentAgentMessages),
 		len(context.completedTools),
 	)
 }

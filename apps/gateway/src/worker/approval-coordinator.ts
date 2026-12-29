@@ -542,11 +542,11 @@ export class ApprovalCoordinator extends DurableObject<Env> {
       return this.requestAdmission.createApprovalRequest(request, path);
     }
     const beholderDecision = path.match(
-      /^\/v1\/beholder\/decisions\/([a-zA-Z0-9._:-]{8,96})\/(primary|comparison)\/(start|step)$/u,
+      /^\/v1\/beholder\/decisions\/([a-zA-Z0-9._:-]{8,96})\/primary\/(start|step)$/u,
     );
     if (request.method === "POST" && beholderDecision) {
       return this.beholderReview.submit(
-        request, path, beholderDecision[1]!, beholderDecision[2]!, beholderDecision[3]!,
+        request, path, beholderDecision[1]!, beholderDecision[2]!,
       );
     }
     const requesterStatus = path.match(

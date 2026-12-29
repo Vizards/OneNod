@@ -37,7 +37,7 @@ Return one final JSON object, without markdown, with decision, reason, and evide
 {"decision":"allow|escalate","reason":"short human-readable explanation","evidence_refs":["input path"]}`
 
 const (
-	gatekeeperVersion     = "e2-authoritative-dogfood-v34"
+	gatekeeperVersion     = "e2-authoritative-dogfood-v35"
 	confirmedConfigSHA256 = "414175058e6f5bb20acc81ed0691cd388969012a8efa7626bf9c00debc001892"
 	confirmedPolicySHA256 = "9dddf2ba3558c426f9d8ff034bf6ab6dc6d5ccc603e9e1d6c4b7cde74634732b"
 )
@@ -103,7 +103,6 @@ type gatekeeperService struct {
 	evidence            *evidenceStore
 	semaphore           chan struct{}
 	waitingSlots        chan struct{}
-	comparisonSemaphore chan struct{}
 	jobs                sync.WaitGroup
 	binarySHA256        string
 	policySHA256        string
@@ -149,11 +148,6 @@ var primaryModelVariant = modelCallVariant{
 	requestFile: evidenceRequestName, responseFile: evidenceResponseName,
 }
 
-var comparisonModelVariant = modelCallVariant{
-	name: comparisonVariantName, thinkingType: "enabled",
-	requestFile: evidenceComparisonRequestName, responseFile: evidenceComparisonResponseName,
-}
-
 func newGatekeeperService(
 	config confirmedConfig,
 	configSHA256 string,
@@ -181,11 +175,6 @@ func newGatekeeperService(
 		}
 		aliases[itemID] = alias
 	}
-	timeoutMS := config.Invocation.TimeoutMS
-	if config.Comparison.TimeoutMS > timeoutMS {
-		timeoutMS = config.Comparison.TimeoutMS
-	}
-	timeout := time.Duration(timeoutMS) * time.Millisecond
 	binarySHA256, err := currentExecutableSHA256()
 	if err != nil {
 		return nil, errors.New("Gatekeeper executable identity unavailable")
@@ -201,19 +190,21 @@ func newGatekeeperService(
 		endpoint: strings.TrimSuffix(config.Provider.BaseURL, "/") + "/chat/completions",
 		apiKey:   append([]byte(nil), apiKey...), targetAliases: aliases, records: records, evidence: evidence,
 		httpClient: &http.Client{
-			Timeout: timeout, Transport: transport,
+			Transport: transport, // Each model call sets its own context deadline.
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return errors.New("Gatekeeper endpoint redirect rejected")
 			},
 		},
-		semaphore:           make(chan struct{}, config.Invocation.MaximumConcurrency),
-		waitingSlots:        make(chan struct{}, config.Invocation.MaximumConcurrency),
-		comparisonSemaphore: make(chan struct{}, config.Comparison.MaximumParallelPairs),
-		binarySHA256:        binarySHA256, policySHA256: gatekeeperPolicySHA256(),
-		buildInput: buildExternalDecisionInputWithEvidenceFromCapture,
+		semaphore:    make(chan struct{}, config.Invocation.MaximumConcurrency),
+		waitingSlots: make(chan struct{}, config.Invocation.MaximumConcurrency),
+		binarySHA256: binarySHA256, policySHA256: gatekeeperPolicySHA256(),
 	}
 	if config.Retrieval.Enabled {
 		service.buildInput = buildRetrievalDecisionInput
+	} else {
+		service.buildInput = func(request localDecisionRequest, aliases map[string]string, capture *transcriptCapture) (externalDecisionInput, contextMetrics, sourceContextEvidence, error) {
+			return buildCompactInput(request, aliases, capture, config.Messages.ModelInputSchemaVersion)
+		}
 	}
 	return service, nil
 }
@@ -243,22 +234,16 @@ func validateCompactConfig(config confirmedConfig) error {
 		config.Invocation.TimeoutMS != 10000 || config.Invocation.AutomaticRetries != 0 ||
 		config.Invocation.MaximumConcurrency != 5 || config.Invocation.Thinking.Type != "disabled" ||
 		!config.Invocation.ReasoningEffortOmitted || config.Invocation.ResponseFormat.Type != "json_object" ||
-		!config.Comparison.Enabled || config.Comparison.Variant != comparisonVariantName ||
-		config.Comparison.ModelID != config.Model.PrimaryID || config.Comparison.Thinking.Type != "enabled" ||
-		config.Comparison.ParallelWithPrimary || !config.Comparison.AsynchronousAfterPrimary ||
-		config.Comparison.TimeoutMS != 600000 || !config.Comparison.SameContextAndPrompt ||
-		!config.Comparison.ObservabilityOnly || config.Comparison.CanAffectHumanApproval ||
-		config.Comparison.CanAffectCredentialFlow || config.Comparison.MaximumParallelPairs != 2 ||
+		config.Comparison.CanAffectHumanApproval || config.Comparison.CanAffectCredentialFlow ||
 		config.Authority.Mode != "dogfood-v1" || !config.Authority.PrimaryCanReleaseCredential ||
 		config.Authority.AllowBehavior != "root-core-signs-short-lived-exact-request-authorization" ||
 		config.Authority.EscalateBehavior != "create-pending-request-and-use-existing-pwa" ||
 		config.Authority.FailureBehavior != "create-pending-request-and-use-existing-pwa" ||
 		config.Authority.AttestationLifetimeSeconds != 30 || config.Authority.ComparisonCanAffectAuthority ||
-		config.Messages.ModelInputSchemaVersion != externalDecisionInputSchemaVersion ||
+		(config.Messages.ModelInputSchemaVersion != frozenCandidateInputSchemaVersion && config.Messages.ModelInputSchemaVersion != externalDecisionInputSchemaVersion) ||
 		!equalStringSlices(config.Messages.TopLevelProvenanceDomains, []string{"user_messages", "assistant_messages", "core_verified_facts"}) ||
 		config.Messages.UserMessageOrder != userMessageOrder || !config.Messages.LatestMessageIndexPointsToLast ||
 		!config.Messages.SessionOrdinalAuthoritativeForOrder ||
-		config.Messages.ComparisonRule != "Both variants receive byte-identical system and user messages; only thinking.type and non-authoritative execution timing differ." ||
 		config.Response.ContentPath != "choices[0].message.content" ||
 		config.Response.ReasoningContentPath != "choices[0].message.reasoning_content" ||
 		!config.Response.RawResponsePersisted || config.Response.RawReasoningContentExposed ||
@@ -279,7 +264,7 @@ func validateCompactConfig(config confirmedConfig) error {
 		!config.Observability.HumanOutcomeAutomaticallyCorrelated || config.Observability.EvidenceIDIsAuthority ||
 		!config.Observability.IndexAppendOnly || config.Observability.ActualCredentialMaterialPersisted ||
 		config.Observability.AuthorizationHeaderPersisted || config.Observability.PollOrDecisionCapabilityPersisted ||
-		config.Observability.RawSigningMaterialPersisted || !config.Observability.ComparisonRequestResponsePersisted {
+		config.Observability.RawSigningMaterialPersisted {
 		return errors.New("E2-AI0 configuration does not match the human-confirmed contract")
 	}
 	return nil
@@ -346,7 +331,7 @@ func (service *gatekeeperService) decide(request localDecisionRequest) localDeci
 		} else if evidence.CollectionErrorCode != nil && safeReasonCode(*evidence.CollectionErrorCode) {
 			code = *evidence.CollectionErrorCode
 		}
-		service.persistUncalledModelPair(bundle, response, started, code)
+		service.persistUncalledDecision(bundle, response, started, code)
 		response.ErrorCode = stringPointer(code)
 		response.LatencyMS = time.Since(started).Milliseconds()
 		response.EvidenceID = evidenceBundleID(bundle)
@@ -364,7 +349,7 @@ func (service *gatekeeperService) decide(request localDecisionRequest) localDeci
 	if request.Mode == "shadow-submit" {
 		return service.submitShadowDecision(request, started, response)
 	}
-	capture, _ := openTranscriptCapture(request.TranscriptPath)
+	capture, _ := openDecisionCapture(request)
 	if capture != nil {
 		capture.deadline = request.decisionDeadline
 		defer capture.close()
@@ -379,7 +364,7 @@ func (service *gatekeeperService) decide(request localDecisionRequest) localDeci
 			response.Reason = localFailureReason(code)
 			response.ErrorCode = stringPointer(code)
 		}
-		service.persistUncalledModelPair(bundle, response, started, code)
+		service.persistUncalledDecision(bundle, response, started, code)
 		response.EvidenceID = evidenceBundleID(bundle)
 		service.writeRecord(request, response, contextMetrics{}, 0)
 		clearLocalDecisionRequest(&request)
@@ -404,54 +389,18 @@ func (service *gatekeeperService) decide(request localDecisionRequest) localDeci
 		response.Reason = localFailureReason(code)
 		response.ErrorCode = stringPointer(code)
 		response.LatencyMS = time.Since(started).Milliseconds()
-		service.persistUncalledModelPair(bundle, response, started, code)
+		service.persistUncalledDecision(bundle, response, started, code)
 		response.EvidenceID = evidenceBundleID(bundle)
 		service.writeRecord(request, response, metrics, 0)
 		clearExternalInput(&input)
 		clearLocalDecisionRequest(&request)
 		return response
 	}
-	if request.Mode == "authoritative" {
-		content, contentErr := joinModelContent(input)
-		if contentErr == nil {
-			result := service.callModelVariant(content, bundle, request.RequestID, primaryModelVariant, started.Add(time.Duration(service.config.Invocation.TimeoutMS)*time.Millisecond))
-			applyModelResult(&response, result)
-			response.EvidenceID = evidenceBundleID(bundle)
-			recordRequest := cloneLocalDecisionRequest(request)
-			recordResponse := response
-			comparisonContent := append([]byte(nil), content...)
-			clear(content)
-			if !service.acquireComparisonSlot(bundle) {
-				comparison := service.skipComparison(bundle, request.RequestID)
-				service.writeRecord(recordRequest, recordResponse, metrics, result.httpStatus, comparison)
-				clear(comparisonContent)
-				clearLocalDecisionRequest(&recordRequest)
-				clearExternalInput(&input)
-				clearLocalDecisionRequest(&request)
-				return response
-			}
-			service.jobs.Add(1)
-			go func() {
-				defer service.jobs.Done()
-				defer clearExternalInput(&input)
-				defer clear(comparisonContent)
-				defer clearLocalDecisionRequest(&recordRequest)
-				defer func() { <-service.comparisonSemaphore }()
-				comparison := service.callModelVariant(
-					comparisonContent, bundle, recordRequest.RequestID, comparisonModelVariant,
-				)
-				service.writeRecord(recordRequest, recordResponse, metrics, result.httpStatus, comparison)
-			}()
-			clearLocalDecisionRequest(&request)
-			return response
-		}
-		clear(content)
-	}
-	result, comparison := service.callModelPair(input, bundle, request.RequestID, request.decisionDeadline)
+	result := service.callDecisionModel(input, bundle, request.RequestID, primaryModelVariant, request.decisionDeadline)
 	clearExternalInput(&input)
 	applyModelResult(&response, result)
 	response.EvidenceID = evidenceBundleID(bundle)
-	service.writeRecord(request, response, metrics, result.httpStatus, comparison)
+	service.writeRecord(request, response, metrics, result.httpStatus)
 	clearLocalDecisionRequest(&request)
 	return response
 }
@@ -480,19 +429,6 @@ func applyModelResult(response *localDecisionResponse, result modelCallResult) {
 	}
 }
 
-func cloneLocalDecisionRequest(request localDecisionRequest) localDecisionRequest {
-	copy := request
-	copy.Prompt = append([]byte(nil), request.Prompt...)
-	copy.ToolInput = append(json.RawMessage(nil), request.ToolInput...)
-	copy.Evidence = append(json.RawMessage(nil), request.Evidence...)
-	if request.HumanOutcome != nil {
-		outcome := *request.HumanOutcome
-		outcome.StatusTimeline = append([]outcomeStatus(nil), request.HumanOutcome.StatusTimeline...)
-		copy.HumanOutcome = &outcome
-	}
-	return copy
-}
-
 // submitShadowDecision freezes the transcript descriptor and durably reserves
 // an evidence identity before acknowledging the Core. Transcript parsing and
 // the model call then run asynchronously. The human approval path can therefore
@@ -512,7 +448,7 @@ func (service *gatekeeperService) submitShadowDecision(
 			response.Reason = localFailureReason(code)
 			response.ErrorCode = stringPointer(code)
 		}
-		service.persistUncalledModelPair(bundle, response, started, code)
+		service.persistUncalledDecision(bundle, response, started, code)
 		response.EvidenceID = evidenceBundleID(bundle)
 		service.writeRecord(request, response, contextMetrics{}, 0)
 		clearLocalDecisionRequest(&request)
@@ -530,13 +466,13 @@ func (service *gatekeeperService) submitShadowDecision(
 			response.Reason = localFailureReason(code)
 			response.ErrorCode = stringPointer(code)
 		}
-		service.persistUncalledModelPair(bundle, response, started, code)
+		service.persistUncalledDecision(bundle, response, started, code)
 		response.EvidenceID = evidenceBundleID(bundle)
 		service.writeRecord(request, response, contextMetrics{}, 0)
 		clearLocalDecisionRequest(&request)
 		return response
 	}
-	capture, err := openTranscriptCapture(request.TranscriptPath)
+	capture, err := openDecisionCapture(request)
 	if err != nil {
 		<-service.semaphore
 		code := "related-context-unavailable"
@@ -549,7 +485,7 @@ func (service *gatekeeperService) submitShadowDecision(
 			response.Reason = localFailureReason(code)
 			response.ErrorCode = stringPointer(code)
 		}
-		service.persistUncalledModelPair(bundle, response, started, code)
+		service.persistUncalledDecision(bundle, response, started, code)
 		response.EvidenceID = evidenceBundleID(bundle)
 		service.writeRecord(request, response, contextMetrics{}, 0)
 		clearLocalDecisionRequest(&request)
@@ -557,7 +493,7 @@ func (service *gatekeeperService) submitShadowDecision(
 	}
 	reservation := service.baseSourceContextEvidence(request, capture.capturedAt, contextMetrics{}, nil)
 	bundle, bundleErr := service.evidence.reserve(
-		reservation, service.binarySHA256, service.policySHA256, service.configSHA256,
+		reservation, service.binarySHA256, service.policySHA256, service.configSHA256, evidenceManifestSchemaVersion,
 	)
 	clearSourceContextEvidence(&reservation)
 	if bundleErr != nil {
@@ -611,31 +547,16 @@ func (service *gatekeeperService) submitShadowDecision(
 				ResponseShape: "not-called", EvidenceRefs: []string{}, FinishReason: "not-received",
 				LatencyMS: time.Since(started).Milliseconds(), EvidenceID: request.RequestID,
 			}
-			service.persistUncalledModelPair(bundle, failed, started, code)
+			service.persistUncalledDecision(bundle, failed, started, code)
 			service.writeRecord(request, failed, metrics, 0)
 			clearExternalInput(&input)
 			clearLocalDecisionRequest(&request)
 			return
 		}
-		result, comparison := service.callModelPair(input, bundle, request.RequestID, request.decisionDeadline)
+		result := service.callDecisionModel(input, bundle, request.RequestID, primaryModelVariant, request.decisionDeadline)
 		clearExternalInput(&input)
-		final := localDecisionResponse{
-			SchemaVersion: gatekeeperWireSchemaVersion, RequestID: request.RequestID,
-			Decision: result.decision, Reason: result.reason,
-			ModelUsed: result.modelUsed, ModelCalled: result.modelCalled,
-			ModelTransport: result.modelTransport, TransportDetail: optionalString(result.transportDetail),
-			ResponseShape: result.responseShape, ScopeResolution: result.scopeResolution,
-			EvidenceRefs:     append([]string(nil), result.evidenceRefs...),
-			ReasoningPresent: result.reasoningPresent, ReasoningBytes: result.reasoningBytes,
-			ReasoningTokens: result.reasoningTokens, FinishReason: result.finishReason,
-			ModelRounds: result.modelRounds, ToolCalls: result.toolCalls, ToolLatencyMS: result.toolLatencyMS,
-			EvidenceRefDiagnostics: append([]string(nil), result.evidenceRefDiagnostics...),
-			LatencyMS:              result.latencyMS, EvidenceID: request.RequestID,
-		}
-		if result.errorCode != "" {
-			final.ErrorCode = stringPointer(result.errorCode)
-		}
-		service.writeRecord(request, final, metrics, result.httpStatus, comparison)
+		final := localResponseFromModelResult(request.RequestID, result)
+		service.writeRecord(request, final, metrics, result.httpStatus)
 		clearLocalDecisionRequest(&request)
 	}()
 
@@ -647,7 +568,7 @@ func (service *gatekeeperService) submitShadowDecision(
 }
 
 func validOutcomeRequest(request localDecisionRequest) bool {
-	return request.SchemaVersion == gatekeeperWireSchemaVersion && request.Mode == "outcome" &&
+	return request.HarnessSnapshot == nil && request.SchemaVersion == gatekeeperWireSchemaVersion && request.Mode == "outcome" &&
 		safeRecordLabel(request.RequestID) && len(request.RequestID) <= 96 && request.HumanOutcome != nil &&
 		request.HumanOutcome.EvidenceID == request.RequestID && validHumanOutcome(*request.HumanOutcome) &&
 		len(request.Prompt) == 0 && absentRawJSON(request.ToolInput) && request.TranscriptPath == "" &&
@@ -662,7 +583,7 @@ func absentRawJSON(value json.RawMessage) bool {
 }
 
 func validTelemetryRequest(request localDecisionRequest) bool {
-	if request.SchemaVersion != gatekeeperWireSchemaVersion || request.Mode != "telemetry" ||
+	if request.HarnessSnapshot != nil || request.SchemaVersion != gatekeeperWireSchemaVersion || request.Mode != "telemetry" ||
 		!safeRecordLabel(request.RequestID) || len(request.RequestID) > 96 || len(request.Prompt) != 0 ||
 		len(request.ToolInput) != 0 || request.TranscriptPath != "" || request.CWD != "" ||
 		len(request.Evidence) == 0 || !json.Valid(request.Evidence) ||
@@ -701,69 +622,18 @@ func validLocalOperationTarget(target operationTarget) bool {
 	return true
 }
 
-func (service *gatekeeperService) callModelPair(
-	input externalDecisionInput,
-	bundle *evidenceBundle,
-	evidenceID string,
-	deadlines ...time.Time,
-) (modelCallResult, modelCallResult) {
+func (service *gatekeeperService) callDecisionModel(input externalDecisionInput, bundle *evidenceBundle, id string, variant modelCallVariant, deadlines ...time.Time) modelCallResult {
 	content, err := joinModelContent(input)
-	if err != nil {
-		clear(content)
-		primary := failedModelCallResult("model-input-provenance-invalid", 0)
-		comparison := failedModelCallResult("model-input-provenance-invalid", 0)
-		started := time.Now()
-		for _, entry := range []struct {
-			variant modelCallVariant
-			result  *modelCallResult
-		}{
-			{primaryModelVariant, &primary},
-			{comparisonModelVariant, &comparison},
-		} {
-			entry.result.latencyMS = time.Since(started).Milliseconds()
-			if writeErr := service.writeFailedModelRequestVariant(
-				bundle, evidenceID, started, entry.result.errorCode, entry.variant,
-			); writeErr != nil {
-				entry.result.errorCode = "evidence-model-request-write-failed"
-				entry.result.reason = localFailureReason(entry.result.errorCode)
-			}
-			_ = service.finishEvidenceBundleVariant(
-				bundle, localResponseFromModelResult(evidenceID, *entry.result), nil, 0,
-				optionalString(entry.result.errorCode), false, entry.variant,
-			)
-		}
-		return primary, comparison
-	}
 	defer clear(content)
-
-	primary := service.callModelVariant(content, bundle, evidenceID, primaryModelVariant, deadlines...)
-	if !service.acquireComparisonSlot(bundle) {
-		return primary, service.skipComparison(bundle, evidenceID)
+	if err == nil {
+		return service.callModelVariant(content, bundle, id, variant, deadlines...)
 	}
-	comparison := service.callModelVariant(content, bundle, evidenceID, comparisonModelVariant)
-	<-service.comparisonSemaphore
-	return primary, comparison
-}
-
-func (service *gatekeeperService) acquireComparisonSlot(bundle *evidenceBundle) bool {
-	if bundle != nil && bundle.retrieval != nil {
-		select {
-		case service.comparisonSemaphore <- struct{}{}:
-			return true
-		default:
-			return false
-		}
-	}
-	service.comparisonSemaphore <- struct{}{}
-	return true
-}
-
-func (service *gatekeeperService) skipComparison(bundle *evidenceBundle, id string) modelCallResult {
-	result := failedModelCallResult("comparison-capacity-unavailable", 0)
-	if err := service.writeFailedModelRequestVariant(bundle, id, time.Now(), result.errorCode, comparisonModelVariant); err != nil {
+	result := failedModelCallResult("model-input-provenance-invalid", 0)
+	if err := service.writeFailedModelRequestVariant(bundle, id, time.Now(), result.errorCode, variant); err != nil {
 		result.errorCode = "evidence-model-request-write-failed"
+		result.reason = localFailureReason(result.errorCode)
 	}
-	_ = service.finishEvidenceBundleVariant(bundle, localResponseFromModelResult(id, result), nil, 0, optionalString(result.errorCode), false, comparisonModelVariant)
+	_ = service.finishEvidenceBundleVariant(bundle, localResponseFromModelResult(id, result), nil, 0, optionalString(result.errorCode), false, variant)
 	return result
 }
 
@@ -803,7 +673,7 @@ func (service *gatekeeperService) callModelVariant(
 	deadlines ...time.Time,
 ) (result modelCallResult) {
 	if service.workerMayPath != "" {
-		return service.callWorkerRetrievalModel(content, bundle, evidenceID, variant, deadlines...)
+		return service.callWorkerRetrievalModel(content, bundle, evidenceID, deadlines...)
 	}
 	if service.config.Retrieval.Enabled || (bundle != nil && bundle.retrieval != nil) {
 		return service.callRetrievalModel(content, bundle, evidenceID, variant, deadlines...)
@@ -1060,7 +930,7 @@ func (service *gatekeeperService) beginEvidenceBundleWithError(
 		}
 	}
 	bundle, err := service.evidence.begin(
-		value, service.binarySHA256, service.policySHA256, service.configSHA256,
+		value, service.binarySHA256, service.policySHA256, service.configSHA256, evidenceManifestSchemaVersion,
 	)
 	if err == nil {
 		return bundle, nil
@@ -1076,7 +946,7 @@ func (service *gatekeeperService) beginEvidenceBundleWithError(
 		return bundle, errors.New(code)
 	}
 	fallbackBundle, fallbackErr := service.evidence.begin(
-		fallback, service.binarySHA256, service.policySHA256, service.configSHA256,
+		fallback, service.binarySHA256, service.policySHA256, service.configSHA256, evidenceManifestSchemaVersion,
 	)
 	if fallbackErr != nil {
 		return nil, errors.New(code)
@@ -1149,7 +1019,7 @@ func fallbackSourceContextEvidence(
 			CoreBinarySHA256: request.CoreBinarySHA256,
 		},
 		TranscriptSnapshot: transcriptSnapshot{
-			Source: "codex-session-jsonl", TaskID: codexTaskID(request.TranscriptPath),
+			Source: request.snapshotSource(), TaskID: codexTaskID(request.TranscriptPath),
 		},
 		Candidates: []contextCandidate{}, CandidateSummary: []contextCandidateSummary{},
 		SelectionMetrics: metrics, ProcessEnvironment: []evidenceEnvironmentEntry{},
@@ -1170,57 +1040,15 @@ func (service *gatekeeperService) writeFailedModelRequest(
 	started time.Time,
 	errorCode string,
 ) error {
-	if err := service.writeFailedModelRequestVariant(
-		bundle, evidenceID, started, errorCode, primaryModelVariant,
-	); err != nil {
-		return err
-	}
-	return service.writeFailedModelRequestVariant(
-		bundle, evidenceID, started, errorCode, comparisonModelVariant,
-	)
+	return service.writeFailedModelRequestVariant(bundle, evidenceID, started, errorCode, primaryModelVariant)
 }
 
-func (service *gatekeeperService) persistUncalledModelPair(
-	bundle *evidenceBundle,
-	primary localDecisionResponse,
-	started time.Time,
-	errorCode string,
-) {
+func (service *gatekeeperService) persistUncalledDecision(bundle *evidenceBundle, response localDecisionResponse, started time.Time, code string) {
 	if bundle == nil {
 		return
 	}
-	comparison := primary
-	comparison.Decision = "escalate"
-	comparison.Reason = localFailureReason(errorCode)
-	comparison.ErrorCode = stringPointer(errorCode)
-	comparison.ModelUsed = false
-	comparison.ModelCalled = false
-	comparison.ModelTransport = ""
-	comparison.TransportDetail = nil
-	comparison.ResponseShape = "not-called"
-	comparison.ScopeResolution = ""
-	comparison.EvidenceRefs = []string{}
-	comparison.ReasoningPresent = false
-	comparison.ReasoningBytes = 0
-	comparison.ReasoningTokens = 0
-	comparison.FinishReason = "not-received"
-	comparison.LatencyMS = time.Since(started).Milliseconds()
-
-	for _, entry := range []struct {
-		variant  modelCallVariant
-		response localDecisionResponse
-	}{
-		{primaryModelVariant, primary},
-		{comparisonModelVariant, comparison},
-	} {
-		if err := service.writeFailedModelRequestVariant(
-			bundle, primary.RequestID, started, errorCode, entry.variant,
-		); err != nil {
-			continue
-		}
-		_ = service.finishEvidenceBundleVariant(
-			bundle, entry.response, nil, 0, stringPointer(errorCode), false, entry.variant,
-		)
+	if err := service.writeFailedModelRequest(bundle, response.RequestID, started, code); err == nil {
+		_ = service.finishEvidenceBundle(bundle, response, nil, 0, stringPointer(code), false)
 	}
 }
 
@@ -1241,19 +1069,6 @@ func (service *gatekeeperService) writeFailedModelRequestVariant(
 		ContentType: service.config.Invocation.ContentType, StartedAt: started.UTC(),
 		RequestSent: false, BuildError: stringPointer(errorCode),
 	})
-}
-
-func (service *gatekeeperService) writeExactModelRequest(
-	bundle *evidenceBundle,
-	evidenceID string,
-	started time.Time,
-	body []byte,
-	sent bool,
-	buildError *string,
-) error {
-	return service.writeExactModelRequestVariant(
-		bundle, evidenceID, started, body, sent, buildError, primaryModelVariant,
-	)
 }
 
 func (service *gatekeeperService) writeExactModelRequestVariant(
@@ -1291,18 +1106,7 @@ func (service *gatekeeperService) finishEvidenceBundle(
 	truncated bool,
 	headerValues ...map[string]string,
 ) error {
-	if err := service.finishEvidenceBundleVariant(
-		bundle, response, rawResponse, httpStatus, errorCode, truncated, primaryModelVariant, headerValues...,
-	); err != nil {
-		return err
-	}
-	comparison := response
-	comparison.ReasoningPresent = false
-	comparison.ReasoningBytes = 0
-	comparison.ReasoningTokens = 0
-	return service.finishEvidenceBundleVariant(
-		bundle, comparison, rawResponse, httpStatus, errorCode, truncated, comparisonModelVariant, headerValues...,
-	)
+	return service.finishEvidenceBundleVariant(bundle, response, rawResponse, httpStatus, errorCode, truncated, primaryModelVariant, headerValues...)
 }
 
 func (service *gatekeeperService) finishEvidenceBundleVariant(
@@ -1491,6 +1295,10 @@ func clearLocalDecisionRequest(request *localDecisionRequest) {
 	clear(request.Evidence)
 	request.Evidence = nil
 	request.CoreBinarySHA256 = ""
+	if request.HarnessSnapshot != nil {
+		clear(request.HarnessSnapshot.Data)
+		request.HarnessSnapshot = nil
+	}
 	request.TranscriptPath = ""
 	request.CWD = ""
 	request.ActualRequest.TargetID = ""

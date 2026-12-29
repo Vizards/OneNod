@@ -10,7 +10,10 @@ export function reviewReason(request: RequestSummary): string {
       : "No Beholder decision was attached to this request.";
   }
   if (diagnostic.code === "worker-decision-unavailable") {
-    return "Beholder could not obtain a decision from its Worker, so human review was required.";
+    return "The requester could not confirm the Worker's decision. Human approval was required.";
+  }
+  if (diagnostic.code === "worker-decision-timeout") {
+    return "The requester timed out waiting for the Worker's final decision. Human approval was required.";
   }
   if (diagnostic.code === "agent-identity-mismatch") {
     return "Beholder did not recognize the running SSH Agent. The model was not called.";

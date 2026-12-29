@@ -31,7 +31,7 @@ func runInternalBeholderWorkerStep(config cliConfig, deps dependencies, expected
 	}
 	if decoder.Decode(&input) != nil || ensureDecoderEOF(decoder) != nil ||
 		!safeBeholderToken(input.EvidenceID, 8, 96) ||
-		(input.Variant != "primary" && input.Variant != "comparison") ||
+		input.Variant != "primary" ||
 		(input.Action != "start" && input.Action != "step") ||
 		len(input.Body) == 0 || len(input.Body) > maximumBeholderWorkerMessage || !json.Valid(input.Body) {
 		return errors.New("invalid Beholder Worker message")
@@ -48,7 +48,7 @@ func runInternalBeholderWorkerStep(config cliConfig, deps dependencies, expected
 		return err
 	}
 	path := "/v1/beholder/decisions/" + input.EvidenceID + "/" + input.Variant + "/" + input.Action
-	ctx, cancel := context.WithTimeout(context.Background(), 190*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 	var response json.RawMessage
 	if err := client.doBeholderWorkerJSON(ctx, path, input.Body, &response); err != nil {

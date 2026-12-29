@@ -34,6 +34,33 @@ type processEvidence struct {
 	ExecutablePathsStored bool     `json:"executable_paths_stored"`
 }
 
+// HasNativeHarnessAncestor selects the local Core transport. Core independently checks
+// the peer's ancestry, executable signature, session and native hook receipts.
+func HasNativeHarnessAncestor() bool {
+	return HasNativeHarnessAncestorFrom(os.Getppid())
+}
+
+// HasNativeHarnessAncestorFrom is a routing hint for an accepted Agent socket.
+func HasNativeHarnessAncestorFrom(pid int) bool {
+	for depth := 0; pid > 1 && depth < maximumHookAncestryDepth; depth++ {
+		node, err := inspectHookProcess(pid)
+		if err != nil || node.ParentPID == pid {
+			return false
+		}
+		switch filepath.Base(node.Path) {
+		case "codex":
+			return false
+		case "agy", "antigravity", "claude":
+			return true
+		}
+		if filepath.Base(filepath.Dir(node.Path)) == "versions" && filepath.Base(filepath.Dir(filepath.Dir(node.Path))) == "claude" {
+			return true
+		}
+		pid = node.ParentPID
+	}
+	return false
+}
+
 func captureHookProcessEvidence(pid int) (processEvidence, error) {
 	evidence := processEvidence{
 		AncestryRefs:          []string{},

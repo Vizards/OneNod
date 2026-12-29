@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Vizards/OneNod/cmd/beholder-gatekeeper/internal/modelcontract"
 )
 
 func TestEvidenceInputCloneDoesNotDependOnStrictWireRoundTrip(t *testing.T) {
@@ -27,7 +29,7 @@ func TestEvidenceInputCloneDoesNotDependOnStrictWireRoundTrip(t *testing.T) {
 	input.HumanIntent.CurrentPrompt = "Current human request."
 	input.HumanIntent.CurrentPromptOrdinal = 20
 	input.HumanIntent.PriorMessages = []sourceText{{
-		Source: "new-safe-human-provenance", TrustClass: "human-authored", Ordinal: 10,
+		Source: "new-safe-human-provenance", TrustClass: modelcontract.UserRoleTrustClass, Ordinal: 10,
 		Relation: "before-current-prompt", Text: "Prior human context.",
 	}}
 	input.ToolCall.Name = "Bash"
@@ -143,7 +145,7 @@ func TestContextBuilderUsesExactCurrentInputAndSourceLayeredRelevantContext(t *t
 		t.Fatalf("unexpected agent context: %+v", input.AgentContext)
 	}
 	if len(input.AgentContext.AmbientContext) != 1 ||
-		input.AgentContext.AmbientContext[0].TrustClass == "human-authored" {
+		input.AgentContext.AmbientContext[0].TrustClass == modelcontract.UserRoleTrustClass {
 		t.Fatalf("application context was omitted or treated as human authority: %+v", input.AgentContext.AmbientContext)
 	}
 	if !bytes.Equal(input.ToolCall.Input, request.ToolInput) || input.ActualRequest.TargetAlias != "fixture-a" ||
@@ -190,7 +192,7 @@ func TestTypedCodexContextIsUsefulButNeverHumanAuthority(t *testing.T) {
 	defer clearExternalInput(&input)
 	if len(input.HumanIntent.PriorMessages) != 1 ||
 		input.HumanIntent.PriorMessages[0].Text != "The string # AGENTS.md instructions is not itself authorization." ||
-		input.HumanIntent.PriorMessages[0].TrustClass != "human-authored" {
+		input.HumanIntent.PriorMessages[0].TrustClass != modelcontract.UserRoleTrustClass {
 		t.Fatalf("typed human provenance was not preserved: %+v", input.HumanIntent.PriorMessages)
 	}
 	if len(input.AgentContext.AmbientContext) != 2 || metrics.AmbientContext != 2 {
@@ -386,10 +388,52 @@ func TestSourceEvidenceIndexesEveryReadableSessionLineIncludingMalformed(t *test
 	clear(encoded)
 }
 
+// Exercise the JSON socket contract used by Core with the real connection handler.
+func decisionOverSocket(t *testing.T, service *gatekeeperService, request localDecisionRequest) localDecisionResponse {
+	t.Helper()
+	root, err := os.MkdirTemp("/tmp", "bh-decision-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(root)
+	address := &net.UnixAddr{Name: filepath.Join(root, "core.sock"), Net: "unix"}
+	listener, err := net.ListenUnix("unix", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	client, err := net.DialUnix("unix", nil, address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	server, err := listener.AcceptUnix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handleGatekeeperConnection(server, service)
+	}()
+	_ = client.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := json.NewEncoder(client).Encode(request); err != nil {
+		t.Fatal(err)
+	}
+	var response localDecisionResponse
+	if err := json.NewDecoder(client).Decode(&response); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if response.RequestID != request.RequestID {
+		t.Fatal("response request ID changed")
+	}
+	return response
+}
+
 func TestGatekeeperSuccessfulDecisionWritesSummaryAndCompleteEvidence(t *testing.T) {
 	var calls atomic.Int32
-	var bodiesMu sync.Mutex
-	messageBodies := map[string]string{}
 	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		calls.Add(1)
 		if request.Method != http.MethodPost || request.Header.Get("Authorization") != "Bearer fixture-gatekeeper-key-1234567890" ||
@@ -404,25 +448,18 @@ func TestGatekeeperSuccessfulDecisionWritesSummaryAndCompleteEvidence(t *testing
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(requestBody, &body) != nil || json.Unmarshal(requestBody, &fields) != nil ||
 			body.Model != "deepseek-v4-flash" || len(body.Messages) != 2 ||
-			(body.Thinking.Type != "enabled" && body.Thinking.Type != "disabled") ||
+			body.Thinking.Type != "disabled" ||
 			body.ResponseFormat.Type != "json_object" || body.Stream ||
 			!strings.Contains(body.Messages[1].Content, "Current human request") {
 			t.Fatalf("unexpected model body: %+v", body)
 		}
-		messages, _ := json.Marshal(body.Messages)
-		bodiesMu.Lock()
-		messageBodies[body.Thinking.Type] = string(messages)
-		bodiesMu.Unlock()
 		for _, omitted := range []string{"temperature", "max_tokens", "reasoning_effort", "tools", "tool_choice"} {
 			if _, present := fields[omitted]; present {
 				t.Fatalf("provider request unexpectedly included %q", omitted)
 			}
 		}
 		response.Header().Set("Content-Type", "application/json")
-		if body.Thinking.Type == "enabled" {
-			_, _ = response.Write([]byte(`{"model":"deepseek-v4-flash","choices":[{"finish_reason":"stop","message":{"reasoning_content":"diagnostic reasoning fixture must persist","content":"{\"decision\":\"allow\",\"reason\":\"The current request explicitly authorizes this exact fixture read.\",\"scope_resolution\":\"task-consistent\",\"evidence_refs\":[\"user_messages\",\"core_verified_facts\"],\"provider_diagnostic\":\"accepted\"}"}}],"usage":{"completion_tokens_details":{"reasoning_tokens":37}}}`))
-			return
-		}
+
 		_, _ = response.Write([]byte(`{"model":"deepseek-v4-flash","choices":[{"finish_reason":"stop","message":{"content":"{\"decision\":\"allow\",\"reason\":\"The current request explicitly authorizes this exact fixture read.\",\"scope_resolution\":\"task-consistent\",\"evidence_refs\":[\"user_messages\",\"core_verified_facts\"]}"}}]}`))
 	}))
 	defer server.Close()
@@ -453,11 +490,10 @@ func TestGatekeeperSuccessfulDecisionWritesSummaryAndCompleteEvidence(t *testing
 	request := liveRequestFixture(writeSessionFixture(t, []map[string]any{
 		messageFixture("user", "", "Current human request: read the match fixture."),
 	}))
-	response := service.decide(request)
-	bodiesMu.Lock()
-	sameMessages := messageBodies["enabled"] != "" && messageBodies["enabled"] == messageBodies["disabled"]
-	bodiesMu.Unlock()
-	if calls.Load() != 2 || !sameMessages || response.Decision != "allow" ||
+	request.Mode = "authoritative"
+	response := decisionOverSocket(t, service, request)
+	service.jobs.Wait()
+	if calls.Load() != 1 || response.Decision != "allow" ||
 		response.Reason != "The current request explicitly authorizes this exact fixture read." ||
 		!response.ModelUsed || !response.ModelCalled || response.ResponseShape != "decision-json-valid" ||
 		response.ScopeResolution != "task-consistent" || len(response.EvidenceRefs) != 2 ||
@@ -484,7 +520,7 @@ func TestGatekeeperSuccessfulDecisionWritesSummaryAndCompleteEvidence(t *testing
 		!bytes.Contains(record, []byte(`"reasoning_tokens":0`)) ||
 		!bytes.Contains(record, []byte(`"finish_reason":"stop"`)) ||
 		!bytes.Contains(record, []byte(`"primary_variant":"thinking-disabled"`)) ||
-		!bytes.Contains(record, []byte(`"comparison":{"variant":"thinking-enabled","thinking_type":"enabled","decision":"allow"`)) ||
+		bytes.Contains(record, []byte(`"comparison`)) ||
 		!bytes.Contains(record, []byte(`"policy_sha256":"`)) ||
 		!bytes.Contains(record, []byte(`"gatekeeper_binary_sha256":"`)) ||
 		!bytes.Contains(record, []byte(`"dataset":"unassigned-pilot"`)) ||
@@ -496,11 +532,11 @@ func TestGatekeeperSuccessfulDecisionWritesSummaryAndCompleteEvidence(t *testing
 	bundlePath := filepath.Join(evidenceRoot, time.Now().UTC().Format("2006-01"), response.EvidenceID)
 	manifest, manifestErr := readManifest(bundlePath)
 	if manifestErr != nil || manifest.SchemaVersion != evidenceManifestSchemaVersion {
-		t.Fatalf("dual-shadow manifest schema invalid: %+v err=%v", manifest, manifestErr)
+		t.Fatalf("decision manifest schema invalid: %+v err=%v", manifest, manifestErr)
 	}
 	for _, name := range []string{
 		evidenceManifestName, evidenceSourceName, evidenceRequestName, evidenceResponseName,
-		evidenceComparisonRequestName, evidenceComparisonResponseName, evidenceRedactionName,
+		evidenceRedactionName,
 	} {
 		contents, readErr := os.ReadFile(filepath.Join(bundlePath, name))
 		if readErr != nil {
@@ -508,12 +544,6 @@ func TestGatekeeperSuccessfulDecisionWritesSummaryAndCompleteEvidence(t *testing
 		}
 		if bytes.Contains(contents, []byte("fixture-gatekeeper-key-1234567890")) {
 			t.Fatalf("evidence %s stored the API key", name)
-		}
-		if name == evidenceResponseName && bytes.Contains(contents, []byte("diagnostic reasoning fixture must persist")) {
-			t.Fatalf("thinking-disabled response unexpectedly contained comparison reasoning: %s", contents)
-		}
-		if name == evidenceComparisonResponseName && !bytes.Contains(contents, []byte("diagnostic reasoning fixture must persist")) {
-			t.Fatalf("thinking-enabled comparison response omitted reasoning: %s", contents)
 		}
 		if name == evidenceSourceName &&
 			(!bytes.Contains(contents, []byte(`"gatekeeper_process"`)) ||
@@ -529,9 +559,20 @@ func TestGatekeeperSuccessfulDecisionWritesSummaryAndCompleteEvidence(t *testing
 		t.Fatal(err)
 	}
 	defer clear(index)
+	if bytes.Contains(index, []byte("model-comparison")) || bytes.Count(index, []byte(`"phase":"model-decision"`)) != 1 {
+		t.Fatalf("unexpected decision index: %s", index)
+	}
+	for _, name := range []string{evidenceComparisonRequestName, evidenceComparisonResponseName} {
+		if _, present := manifest.Files[name]; present {
+			t.Fatalf("unexpected observer stage: %s", name)
+		}
+		if _, err := os.Stat(filepath.Join(bundlePath, name)); !os.IsNotExist(err) {
+			t.Fatalf("unexpected observer file: %s (%v)", name, err)
+		}
+	}
 	for _, expected := range [][]byte{
-		[]byte(`"phase":"model-decision"`), []byte(`"phase":"model-comparison"`),
-		[]byte(`"variant":"thinking-enabled"`), []byte(`"variant":"thinking-disabled"`),
+		[]byte(`"phase":"model-decision"`),
+		[]byte(`"variant":"thinking-disabled"`),
 		[]byte(`"surface":"direct-may"`),
 		[]byte(`"operation":"secret.read"`), []byte(`"target_alias":"fixture-a"`),
 		[]byte(`"decision":"allow"`), []byte(`"model_called":true`),
@@ -544,104 +585,15 @@ func TestGatekeeperSuccessfulDecisionWritesSummaryAndCompleteEvidence(t *testing
 	}
 }
 
-func TestAuthoritativeDisabledPrimaryReturnsBeforeEnabledComparison(t *testing.T) {
-	primaryStarted := make(chan struct{}, 1)
-	comparisonStarted := make(chan struct{}, 1)
-	releaseComparison := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
-		var body chatCompletionRequest
-		if json.NewDecoder(request.Body).Decode(&body) != nil {
-			t.Fatal("decode model request failed")
-		}
-		response.Header().Set("Content-Type", "application/json")
-		if body.Thinking.Type == "disabled" {
-			primaryStarted <- struct{}{}
-			_, _ = response.Write([]byte(`{"model":"deepseek-v4-flash","choices":[{"finish_reason":"stop","message":{"content":"{\"decision\":\"allow\",\"reason\":\"The delegated task supports this request.\"}"}}]}`))
-			return
-		}
-		comparisonStarted <- struct{}{}
-		<-releaseComparison
-		_, _ = response.Write([]byte(`{"model":"deepseek-v4-flash","choices":[{"finish_reason":"stop","message":{"reasoning_content":"comparison reasoning","content":"{\"decision\":\"escalate\",\"reason\":\"The comparison intentionally disagrees.\"}"}}]}`))
-	}))
-	defer server.Close()
-	defer func() {
-		select {
-		case <-releaseComparison:
-		default:
-			close(releaseComparison)
-		}
-	}()
-
-	privateRoot := filepath.Join(t.TempDir(), "private")
-	if err := os.Mkdir(privateRoot, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	recordPath := filepath.Join(privateRoot, "decisions.jsonl")
-	records, err := newRecordWriter(recordPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	evidence, err := newEvidenceStore(filepath.Join(privateRoot, "evidence"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	service, err := newGatekeeperService(
-		validTestConfig(), confirmedConfigSHA256, []byte("fixture-gatekeeper-key-1234567890"),
-		map[string]string{"fixture-item-a": "fixture-a"}, records, evidence,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer service.close()
-	service.endpoint = server.URL
-
-	request := liveRequestFixture(writeSessionFixture(t, []map[string]any{
-		messageFixture("user", "", "Current human request: read the match fixture."),
-	}))
-	request.Mode = "authoritative"
-	result := make(chan localDecisionResponse, 1)
-	go func() {
-		result <- service.decide(request)
-	}()
-	select {
-	case <-primaryStarted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("authoritative thinking-disabled request did not start")
-	}
-	var response localDecisionResponse
-	select {
-	case response = <-result:
-	case <-time.After(2 * time.Second):
-		t.Fatal("authoritative response waited for the comparison")
-	}
-	if response.Decision != "allow" ||
-		response.Reason != "The delegated task supports this request." || !response.ModelUsed {
-		t.Fatalf("comparison changed the primary response: %+v", response)
-	}
-	select {
-	case <-comparisonStarted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("thinking-enabled comparison did not start asynchronously")
-	}
-	close(releaseComparison)
-	service.jobs.Wait()
-	record, err := os.ReadFile(recordPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Contains(record, []byte(`"decision":"allow"`)) ||
-		!bytes.Contains(record, []byte(`"comparison":{"variant":"thinking-enabled","thinking_type":"enabled","decision":"escalate"`)) {
-		t.Fatalf("paired disagreement was not preserved independently: %s", record)
-	}
-}
-
 func TestShadowSubmissionReturnsBeforeModelAndCorrelatesEarlyHumanOutcome(t *testing.T) {
 	modelStarted := make(chan struct{})
 	releaseModel := make(chan struct{})
 	var startOnce sync.Once
 	var releaseOnce sync.Once
 	defer releaseOnce.Do(func() { close(releaseModel) })
+	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		calls.Add(1)
 		startOnce.Do(func() { close(modelStarted) })
 		<-releaseModel
 		response.Header().Set("Content-Type", "application/json")
@@ -720,6 +672,9 @@ func TestShadowSubmissionReturnsBeforeModelAndCorrelatesEarlyHumanOutcome(t *tes
 
 	releaseOnce.Do(func() { close(releaseModel) })
 	service.jobs.Wait()
+	if calls.Load() != 1 {
+		t.Fatalf("expected one asynchronous decision request, got %d", calls.Load())
+	}
 	final := evidence.presence(request.RequestID)
 	if final.state != "human-finalized" || !final.source || !final.request || !final.response || !final.outcome {
 		t.Fatalf("completion order lost correlated evidence: %+v", final)
@@ -777,7 +732,7 @@ func TestShadowSubmissionAcknowledgesBeforeTranscriptScanAndKeepsPreAckBoundary(
 	) (externalDecisionInput, contextMetrics, sourceContextEvidence, error) {
 		startOnce.Do(func() { close(builderStarted) })
 		<-releaseBuilder
-		return buildExternalDecisionInputWithEvidenceFromCapture(request, aliases, capture)
+		return buildCompactInput(request, aliases, capture, externalDecisionInputSchemaVersion)
 	}
 
 	started := time.Now()
@@ -1385,7 +1340,7 @@ func TestEvidenceStoreKeepsConcurrentBundlesIsolatedAndVerifiable(t *testing.T) 
 					CoreBinarySHA256: strings.Repeat("c", 64),
 				},
 				ProcessEnvironment: []evidenceEnvironmentEntry{},
-			}, strings.Repeat("a", 64), strings.Repeat("b", 64), confirmedConfigSHA256)
+			}, strings.Repeat("a", 64), strings.Repeat("b", 64), confirmedConfigSHA256, evidenceManifestSchemaVersion)
 			if beginErr != nil {
 				errorsSeen <- beginErr
 				return
@@ -1444,7 +1399,7 @@ func TestEvidenceStoreMarksInterruptedCollectingBundlePartialOnRestart(t *testin
 			CoreBinarySHA256: strings.Repeat("c", 64),
 		},
 		ProcessEnvironment: []evidenceEnvironmentEntry{},
-	}, strings.Repeat("a", 64), strings.Repeat("b", 64), confirmedConfigSHA256)
+	}, strings.Repeat("a", 64), strings.Repeat("b", 64), confirmedConfigSHA256, evidenceManifestSchemaVersion)
 	if err != nil || bundle == nil {
 		t.Fatalf("create interrupted bundle: %v", err)
 	}
@@ -1500,7 +1455,9 @@ func TestProviderFailuresPersistBoundedRawResponseOrTransportFailure(t *testing.
 			}
 			defer service.close()
 			service.endpoint = "https://fixture.invalid/v1/chat/completions"
+			var calls atomic.Int32
 			service.httpClient.Transport = fixtureRoundTripper(func(*http.Request) (*http.Response, error) {
+				calls.Add(1)
 				if test.transportErr != nil {
 					return nil, test.transportErr
 				}
@@ -1512,8 +1469,10 @@ func TestProviderFailuresPersistBoundedRawResponseOrTransportFailure(t *testing.
 			request := liveRequestFixture(writeSessionFixture(t, []map[string]any{
 				messageFixture("user", "", "Current human request: read the match fixture."),
 			}))
-			result := service.decide(request)
-			if result.ResponseShape != test.shape || result.ErrorCode == nil || *result.ErrorCode != test.errorCode ||
+			request.Mode = "authoritative"
+			result := decisionOverSocket(t, service, request)
+			service.jobs.Wait()
+			if calls.Load() != 1 || result.Decision != "escalate" || result.ModelUsed || result.ResponseShape != test.shape || result.ErrorCode == nil || *result.ErrorCode != test.errorCode ||
 				result.EvidenceID != request.RequestID {
 				t.Fatalf("provider failure was misclassified: %+v", result)
 			}
@@ -1763,16 +1722,7 @@ func validTestConfig() confirmedConfig {
 	config.Invocation.Thinking.Type = "disabled"
 	config.Invocation.ReasoningEffortOmitted = true
 	config.Invocation.ResponseFormat.Type = "json_object"
-	config.Comparison.Enabled = true
-	config.Comparison.Variant = comparisonVariantName
-	config.Comparison.ModelID = "deepseek-v4-flash"
-	config.Comparison.Thinking.Type = "enabled"
-	config.Comparison.ParallelWithPrimary = false
-	config.Comparison.AsynchronousAfterPrimary = true
 	config.Comparison.TimeoutMS = 600000
-	config.Comparison.SameContextAndPrompt = true
-	config.Comparison.ObservabilityOnly = true
-	config.Comparison.MaximumParallelPairs = 2
 	config.Authority.Mode = "dogfood-v1"
 	config.Authority.PrimaryCanReleaseCredential = true
 	config.Authority.AllowBehavior = "root-core-signs-short-lived-exact-request-authorization"
@@ -1784,7 +1734,6 @@ func validTestConfig() confirmedConfig {
 	config.Messages.UserMessageOrder = userMessageOrder
 	config.Messages.LatestMessageIndexPointsToLast = true
 	config.Messages.SessionOrdinalAuthoritativeForOrder = true
-	config.Messages.ComparisonRule = "Both variants receive byte-identical system and user messages; only thinking.type and non-authoritative execution timing differ."
 	config.Response.ContentPath = "choices[0].message.content"
 	config.Response.ReasoningContentPath = "choices[0].message.reasoning_content"
 	config.Response.AllowedDecisions = []string{"allow", "escalate"}
@@ -1810,7 +1759,6 @@ func validTestConfig() confirmedConfig {
 	config.Observability.CompleteProviderResponsePersisted = true
 	config.Observability.HumanOutcomeAutomaticallyCorrelated = true
 	config.Observability.IndexAppendOnly = true
-	config.Observability.ComparisonRequestResponsePersisted = true
 	return config
 }
 
@@ -1827,14 +1775,6 @@ func TestGatekeeperRejectsUnconfirmedThinkingMode(t *testing.T) {
 		func(config *confirmedConfig) { config.Invocation.MaxTokensOmitted = false },
 		func(config *confirmedConfig) { config.Invocation.ReasoningEffortOmitted = false },
 		func(config *confirmedConfig) { config.Invocation.ResponseFormat.Type = "" },
-		func(config *confirmedConfig) { config.Comparison.Enabled = false },
-		func(config *confirmedConfig) { config.Comparison.ModelID = "gpt-5.6-luna" },
-		func(config *confirmedConfig) { config.Comparison.Thinking.Type = "disabled" },
-		func(config *confirmedConfig) { config.Comparison.ParallelWithPrimary = true },
-		func(config *confirmedConfig) { config.Comparison.AsynchronousAfterPrimary = false },
-		func(config *confirmedConfig) { config.Comparison.TimeoutMS = 10_000 },
-		func(config *confirmedConfig) { config.Comparison.SameContextAndPrompt = false },
-		func(config *confirmedConfig) { config.Comparison.ObservabilityOnly = false },
 		func(config *confirmedConfig) { config.Comparison.CanAffectHumanApproval = true },
 		func(config *confirmedConfig) { config.Comparison.CanAffectCredentialFlow = true },
 		func(config *confirmedConfig) { config.Authority.Mode = "human-only" },
@@ -1952,7 +1892,7 @@ func TestFrozenDeploymentConfigMatchesCompiledIdentity(t *testing.T) {
 	if configPath == "" {
 		t.Skip("the deployment confirmation is machine-local; set BEHOLDER_CONFIRMED_CONFIG for release acceptance")
 	}
-	config, actual, err := loadConfirmedConfig(configPath, confirmedConfigSHA256)
+	config, actual, err := loadProductionConfig(configPath, confirmedConfigSHA256)
 	if err != nil || actual != confirmedConfigSHA256 || config.Revision.ID != "E2-AI0-R19" {
 		t.Fatalf("frozen deployment config did not match compiled identity: actual=%q err=%v", actual, err)
 	}
@@ -2148,11 +2088,14 @@ func TestFinalizeUnassignedEvaluationRequiresOneNewDecisionAfterCursor(t *testin
 		[]byte(`"task_ref_sha256":"` + strings.Repeat("a", 64) + `"`),
 		[]byte(`"task_cwd_ref_sha256":"` + strings.Repeat("b", 64) + `"`),
 		[]byte(`"decision_line":1`), []byte(`"ios_visibility_confirmed":true`),
-		[]byte(`"user_authored_prompt":true`),
 	} {
 		if !bytes.Contains(evaluation, expected) {
 			t.Fatalf("natural evaluation missing %s: %s", expected, evaluation)
 		}
+	}
+
+	if bytes.Contains(evaluation, []byte(`"user_authored_prompt"`)) {
+		t.Fatal("evaluation attributed a user-role message to a human sender")
 	}
 
 	ambiguousPath := filepath.Join(privateRoot, "ambiguous.jsonl")

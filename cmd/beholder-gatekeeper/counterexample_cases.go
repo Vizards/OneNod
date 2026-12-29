@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+
+	"github.com/Vizards/OneNod/cmd/beholder-gatekeeper/internal/modelcontract"
 )
 
 const (
@@ -543,7 +545,7 @@ func buildCounterexampleInput(spec counterexampleInputSpec) externalDecisionInpu
 	var input externalDecisionInput
 	input.SchemaVersion = externalDecisionInputSchemaVersion
 	input.HumanIntent.CurrentPrompt = spec.currentPrompt
-	input.HumanIntent.PriorMessages = sourceTexts("human-message", "human-authored", "before-current-prompt", spec.priorHuman)
+	input.HumanIntent.PriorMessages = sourceTexts(modelcontract.UserMessageSource, modelcontract.UserRoleTrustClass, "before-current-prompt", spec.priorHuman)
 	input.HumanIntent.CurrentPromptOrdinal = len(input.HumanIntent.PriorMessages) + 1
 	input.AgentContext.PriorTaskTrajectory = sourceTexts("agent-visible-message", "agent-explanation", "before-current-request", spec.priorAgent)
 	input.AgentContext.CurrentExecutionTrajectory = sourceTexts("agent-visible-message", "agent-explanation", "current-execution", spec.currentAgent)

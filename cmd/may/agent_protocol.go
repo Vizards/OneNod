@@ -35,10 +35,11 @@ type sshAuthorizationSession struct {
 }
 
 type localClientContext struct {
-	Evidence    applicationEvidence
-	Observation clientObservation
-	ScopeID     string
-	ScopeKind   string
+	sshPeerToken []byte // Kernel identity of the accepted socket; local to the Agent and Core.
+	Evidence     applicationEvidence
+	Observation  clientObservation
+	ScopeID      string
+	ScopeKind    string
 }
 
 type sshOperation struct {

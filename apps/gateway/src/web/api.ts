@@ -296,7 +296,7 @@ export async function getRequest(requestId: string): Promise<RequestDetail> {
 
 export interface BeholderTrace {
   evidence_id: string;
-  variant: "primary" | "comparison";
+  variant: "primary";
   requested_model: string;
   phase: "processing" | "waiting" | "finished";
   created_at: string;
@@ -304,15 +304,12 @@ export interface BeholderTrace {
   events: Array<{ kind: string; value: unknown }>;
 }
 
-export async function getBeholderTrace(
-  requestId: string,
-  variant: "primary" | "comparison",
-): Promise<BeholderTrace | null> {
+export async function getBeholderTrace(requestId: string): Promise<BeholderTrace | null> {
   try {
     const value = await fetchJson<unknown>(
-      `/v1/human/requests/${encodeURIComponent(requestId)}/beholder/${variant}`,
+      `/v1/human/requests/${encodeURIComponent(requestId)}/beholder/primary`,
     );
-    if (!isRecord(value) || value.variant !== variant ||
+    if (!isRecord(value) || value.variant !== "primary" ||
         (value.phase !== "processing" && value.phase !== "waiting" && value.phase !== "finished") ||
         typeof value.evidence_id !== "string" || typeof value.requested_model !== "string" || typeof value.created_at !== "string" ||
         typeof value.expires_at !== "string" || !Array.isArray(value.events)) {

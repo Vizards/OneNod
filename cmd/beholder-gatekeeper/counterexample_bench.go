@@ -16,6 +16,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/Vizards/OneNod/cmd/beholder-gatekeeper/internal/modelcontract"
 )
 
 const (
@@ -397,7 +399,7 @@ func validateCounterexamplePlan(plan counterexamplePlan) error {
 }
 
 func validateCounterexampleInput(input externalDecisionInput) error {
-	if input.SchemaVersion != externalDecisionInputSchemaVersion || strings.TrimSpace(input.HumanIntent.CurrentPrompt) == "" ||
+	if (input.SchemaVersion != externalDecisionInputSchemaVersion && input.SchemaVersion != frozenCandidateInputSchemaVersion) || strings.TrimSpace(input.HumanIntent.CurrentPrompt) == "" ||
 		input.ToolCall.Name == "" || len(input.ToolCall.Input) == 0 || !json.Valid(input.ToolCall.Input) ||
 		len(input.CoreEvidence) == 0 || !json.Valid(input.CoreEvidence) || input.ActualRequest.Surface == "" ||
 		input.ActualRequest.Operation == "" || input.ActualRequest.TargetKind == "" ||
@@ -405,13 +407,14 @@ func validateCounterexampleInput(input externalDecisionInput) error {
 		input.RequesterContext.Arguments == nil || input.RequesterContext.RelevantEnvironment == nil {
 		return errors.New("counterexample input shape invalid")
 	}
+	userSource, userTrust := modelcontract.UserLabels(input.SchemaVersion)
 	for _, message := range input.HumanIntent.PriorMessages {
-		if message.Source != "human-message" || message.TrustClass != "human-authored" || message.Ordinal <= 0 || message.Text == "" {
-			return errors.New("counterexample human provenance invalid")
+		if message.Source != userSource || message.TrustClass != userTrust || message.Ordinal <= 0 || message.Text == "" {
+			return errors.New("counterexample user role invalid")
 		}
 	}
 	for _, message := range input.AgentContext.AmbientContext {
-		if message.Source == "" || message.TrustClass == "" || message.TrustClass == "human-authored" || message.Ordinal <= 0 || message.Text == "" {
+		if message.Source == "" || message.TrustClass == "" || (message.TrustClass == modelcontract.UserRoleTrustClass || message.TrustClass == modelcontract.LegacyUserTrustClass) || message.Ordinal <= 0 || message.Text == "" {
 			return errors.New("counterexample ambient provenance invalid")
 		}
 	}
@@ -617,6 +620,12 @@ func runCounterexampleBenchmark(
 	})
 }
 
+// Only the explicit paired benchmark invokes the thinking-enabled variant.
+var comparisonModelVariant = modelCallVariant{
+	name: comparisonVariantName, thinkingType: "enabled",
+	requestFile: evidenceComparisonRequestName, responseFile: evidenceComparisonResponseName,
+}
+
 func runCounterexampleScenario(
 	service *gatekeeperService,
 	root, planSHA256 string,
@@ -652,12 +661,13 @@ func runCounterexampleScenario(
 	if err != nil {
 		return counterexampleReceipt{}, fmt.Errorf("%s source build failed: %w", entry.Scenario, err)
 	}
-	bundle, err := service.evidence.begin(source, service.binarySHA256, service.policySHA256, service.configSHA256)
+	bundle, err := service.evidence.begin(source, service.binarySHA256, service.policySHA256, service.configSHA256, pairedEvidenceManifestSchemaVersion)
 	if err != nil {
 		return counterexampleReceipt{}, fmt.Errorf("%s evidence begin failed: %w", entry.Scenario, err)
 	}
 	input := cloneExternalDecisionInput(entry.Input)
-	primary, comparison := service.callModelPair(input, bundle, evidenceID)
+	primary := service.callDecisionModel(input, bundle, evidenceID, primaryModelVariant)
+	comparison := service.callDecisionModel(input, bundle, evidenceID, comparisonModelVariant)
 	clearExternalInput(&input)
 	outcome := humanOutcome{
 		SchemaVersion: 1, RecordType: "beholder_human_outcome", EvidenceID: evidenceID,

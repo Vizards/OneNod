@@ -13,28 +13,20 @@ export function BeholderReviewPage() {
   const request = useQuery({ queryKey: ["request", requestId], queryFn: () => getRequest(requestId) });
   const primary = useQuery({
     queryKey: ["beholder-review", requestId, "primary"],
-    queryFn: () => getBeholderTrace(requestId, "primary"),
+    queryFn: () => getBeholderTrace(requestId),
     enabled: request.isSuccess,
     refetchInterval: (query) => query.state.data && query.state.data.phase !== "finished" ? 3_000 : false,
   });
-  const comparison = useQuery({
-    queryKey: ["beholder-review", requestId, "comparison"],
-    queryFn: () => getBeholderTrace(requestId, "comparison"),
-    enabled: request.isSuccess,
-    refetchInterval: (query) => {
-      if (query.state.data && query.state.data.phase !== "finished") return 5_000;
-      if (query.state.data === null && primary.data &&
-          Date.parse(primary.data.created_at) + 180_000 > Date.now()) return 5_000;
-      return false;
-    },
-  });
-  useSessionExpiryRecovery(request.error ?? primary.error ?? comparison.error);
+  useSessionExpiryRecovery(request.error ?? primary.error);
 
   if (request.isPending) return <RequestListSkeleton />;
   if (request.isError) return <InlineError message={toErrorMessage(request.error)} onRetry={() => void request.refetch()} />;
   const status = effectiveStatus(request.data);
   const primaryResult = primary.data?.events.findLast((event) => event.kind === "result");
   const result = asRecord(primaryResult?.value);
+  const modelRecommendation = result?.model_used === true && (
+    result.decision === "allow" ? "Approve" : result.decision === "escalate" ? "Human review" : undefined
+  );
   const reason = request.data.client.beholderDiagnostic || !result
     ? reviewReason(request.data)
     : result.error_code || result.model_used === false
@@ -60,9 +52,6 @@ export function BeholderReviewPage() {
       <div className="rounded-card border border-subtle bg-surface p-5">
         <h2 className="text-sm font-semibold">{status === "pending" ? "Why you are being asked" : "Authorization"}</h2>
         <p className="mt-2 text-sm leading-6 text-secondary">{reason}</p>
-        {typeof result?.reason === "string" ? (
-          <p className="mt-3 whitespace-pre-wrap text-sm leading-6 [overflow-wrap:anywhere]">{result.reason}</p>
-        ) : null}
         {status === "pending" ? (
           <Link
             to="/requests"
@@ -74,42 +63,35 @@ export function BeholderReviewPage() {
         ) : null}
       </div>
 
+      {modelRecommendation && typeof result?.reason === "string" ? (
+        <div className="mt-4 rounded-card border border-subtle bg-surface p-5">
+          <h2 className="text-sm font-semibold">Model recommendation · {modelRecommendation}</h2>
+          <p className="mt-2 whitespace-pre-wrap text-sm leading-6 [overflow-wrap:anywhere]">{result.reason}</p>
+        </div>
+      ) : null}
       <TraceSection
-        title="Decision review"
-        description="The decision uses a thinking-disabled model call. Only reasoning actually returned by the provider can be shown."
         trace={primary.data}
         loading={primary.isPending}
         error={primary.error}
         retry={() => void primary.refetch()}
       />
-      <TraceSection
-        title="Thinking-enabled comparison"
-        description="This separate review is for observation only; it cannot approve the request."
-        trace={comparison.data}
-        loading={comparison.isPending}
-        error={comparison.error}
-        retry={() => void comparison.refetch()}
-      />
     </section>
   );
 }
 
-function TraceSection({ title, description, trace, loading, error, retry }: {
-  title: string;
-  description?: string;
+function TraceSection({ trace, loading, error, retry }: {
   trace: BeholderTrace | null | undefined;
   loading: boolean;
   error: unknown;
   retry: () => void;
 }) {
   return (
-    <section className="mt-6" aria-label={title}>
+    <section className="mt-6" aria-labelledby="decision-review-title">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h2 className="text-lg font-semibold">{title}</h2>
+        <h2 id="decision-review-title" className="text-lg font-semibold">Decision review</h2>
         {trace ? <span className="text-xs text-secondary">Available until {formatDateTime(trace.expires_at)}</span> : null}
       </div>
       {trace ? <p className="mt-1 text-xs text-secondary">Model requested: {trace.requested_model}</p> : null}
-      {description ? <p className="mt-1 text-sm text-secondary">{description}</p> : null}
       {loading ? <p className="mt-3 text-sm text-secondary">Loading review…</p> : null}
       {error ? <div className="mt-3"><InlineError message={toErrorMessage(error)} onRetry={retry} /></div> : null}
       {trace === null ? (
@@ -124,7 +106,6 @@ function TraceSection({ title, description, trace, loading, error, retry }: {
 }
 
 function ReviewEvents({ trace }: { trace: BeholderTrace }) {
-  const toolNames = new Map<string, string>();
   let round = 0;
   return (
     <div className="mt-3 grid gap-3">
@@ -146,34 +127,34 @@ function ReviewEvents({ trace }: { trace: BeholderTrace }) {
           const message = asRecord(value.message);
           if (!message) return null;
           const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
-          for (const call of calls) {
-            const item = asRecord(call);
-            const fn = asRecord(item?.function);
-            if (typeof item?.id === "string" && typeof fn?.name === "string") toolNames.set(item.id, fn.name);
+          const toolResults = new Map<string, unknown>();
+          for (let i = index + 1; i < trace.events.length; i++) {
+            const next = trace.events[i]!;
+            if (next.kind !== "tool") break;
+            const output = asRecord(next.value);
+            if (typeof output?.tool_call_id === "string") {
+              toolResults.set(output.tool_call_id, output.content);
+            }
           }
           return (
             <div key={index} className="rounded-card border border-subtle bg-surface p-4">
               <h3 className="text-sm font-semibold">Step {round}</h3>
               {typeof value.response_model === "string" ? <p className="mt-1 text-xs text-secondary">Provider response model: {value.response_model}</p> : null}
-              {typeof message.reasoning_content === "string" && message.reasoning_content ? (
-                <TextBlock label="Model reasoning" value={message.reasoning_content} />
-              ) : <p className="mt-3 text-xs text-secondary">The provider did not return reasoning for this step.</p>}
               {calls.map((call, callIndex) => {
                 const item = asRecord(call);
                 const fn = asRecord(item?.function);
-                return <TextBlock key={callIndex} label={`Context requested · ${String(fn?.name ?? "unknown")}`} value={fn?.arguments} />;
+                const id = typeof item?.id === "string" ? item.id : undefined;
+                return (
+                  <details key={callIndex} className="mt-3 rounded-control border border-subtle p-3 text-sm">
+                    <summary className="cursor-pointer font-medium">{String(fn?.name ?? "Tool call")}</summary>
+                    <TextBlock label="Call ID" value={id} />
+                    <TextBlock label="Arguments" value={fn?.arguments} />
+                    <TextBlock label="Returned result" value={id ? toolResults.get(id) : undefined} />
+                  </details>
+                );
               })}
               {typeof message.content === "string" && message.content ? <TextBlock label="Model response" value={message.content} /> : null}
             </div>
-          );
-        }
-        if (event.kind === "tool") {
-          const name = typeof value.tool_call_id === "string" ? toolNames.get(value.tool_call_id) : undefined;
-          return (
-            <details key={index} className="rounded-card border border-subtle bg-surface p-4 text-sm">
-              <summary className="cursor-pointer font-medium">Context returned{ name ? ` · ${name}` : "" }</summary>
-              <TextBlock label="Original result" value={value.content} />
-            </details>
           );
         }
         if (event.kind === "result") {

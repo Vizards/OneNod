@@ -166,7 +166,11 @@ func requestSshSignature(
 	if len(diagnostics) == 1 && validBeholderDiagnostic(diagnostics[0]) {
 		diagnostic = diagnostics[0]
 	}
-	if beholderBinding != "" {
+	nativePeer := localClient.sshPeerToken
+	if beholderBinding != "" || diagnostic != nil || (operation.Kind != "git.ssh-signature" && (operation.Kind != "ssh.authentication" || operation.SessionBinding != "verified")) {
+		nativePeer = nil
+	}
+	if beholderBinding != "" || len(nativePeer) != 0 {
 		canonicalRequest, canonicalErr := canonicalJSON(request)
 		if canonicalErr == nil {
 			target := sshBeholderOperationTarget(
@@ -179,13 +183,17 @@ func requestSshSignature(
 			traceID := ""
 			if diagnostic != nil {
 				traceID = diagnostic.TraceID
+			} else if len(nativePeer) != 0 {
+				if trace := newBeholderDiagnostic("core", "decision-unavailable", nil); trace != nil {
+					traceID = trace.TraceID
+				}
 			}
 			_, observation, _ := observeBeholderAgentOperationWithEvidence(
 				deps,
 				beholderBinding,
 				target,
 				credential.DeviceID,
-				traceID,
+				traceID, nativePeer,
 			)
 			outcome.setObservation(observation)
 			attachBeholderAuthorization(&request, observation)

@@ -68,11 +68,18 @@ type retrievalToolAudit struct {
 
 var retrievalRoundPattern = regexp.MustCompile(`^round-thinking-(disabled|enabled)-(00[1-9]|01[0-9]|02[0-4])-(request|response|tools)\.json$`)
 
+const singleDecisionVersion = "e2-authoritative-dogfood-v35"
+
 func retrievalVersion(version string) bool {
-	return version == "e2-authoritative-dogfood-v33" || version == "e2-authoritative-dogfood-v34" || workerContextVersion(version)
+	return version == "e2-authoritative-dogfood-v33" || version == "e2-authoritative-dogfood-v34" || version == singleDecisionVersion || workerContextVersion(version)
 }
 
-func workerContextVersion(version string) bool { return version == "beholder-worker-context-v1" }
+const singleWorkerVersion = "beholder-worker-context-v2"
+
+func workerContextVersion(version string) bool {
+	return version == "beholder-worker-context-v1" || version == singleWorkerVersion
+}
+
 func validRetrievalStage(name string, base []string) bool {
 	return slices.Contains(base, name) || name == "07-session-snapshot.jsonl" || name == "08-retrieval-request.json" || retrievalRoundPattern.MatchString(name)
 }
@@ -151,7 +158,7 @@ func inspectRetrieval(bundle string, m manifest, source sourceAuditRecord, prima
 	}
 	fail := func(code string) { out.Errors = append(out.Errors, "retrieval-"+code) }
 	r := source.Retrieval
-	if r == nil || !((r.SchemaVersion == 1 && r.StorageFormat == "") || (r.SchemaVersion == 2 && r.StorageFormat == retrieval.IndexedFormat)) || r.PrefetchedHistory || r.GeneratedSummary || r.SessionFile != "07-session-snapshot.jsonl" || r.RequestFile != "08-retrieval-request.json" || r.ToolsSHA256 != hashBytes(retrieval.Tools()) {
+	if r == nil || !((r.SchemaVersion == 1 && r.StorageFormat == "") || (r.SchemaVersion == 2 && (r.StorageFormat == retrieval.IndexedFormat || r.StorageFormat == retrieval.AgyIndexedFormat))) || r.PrefetchedHistory || r.GeneratedSummary || r.SessionFile != "07-session-snapshot.jsonl" || r.RequestFile != "08-retrieval-request.json" || r.ToolsSHA256 != hashBytes(retrieval.Tools()) {
 		fail("source-contract-invalid")
 		return
 	}
@@ -172,7 +179,7 @@ func inspectRetrieval(bundle string, m manifest, source sourceAuditRecord, prima
 		}
 		info, statErr := file.Stat()
 		if statErr == nil {
-			store, err = retrieval.Freeze(context.Background(), io.NewSectionReader(file, 0, info.Size()), string(request), m.EvidenceID)
+			store, err = retrieval.FreezeFormat(context.Background(), r.StorageFormat, io.NewSectionReader(file, 0, info.Size()), string(request), m.EvidenceID)
 		} else {
 			err = statErr
 		}
@@ -271,6 +278,9 @@ func inspectRetrievalRounds(bundle string, m manifest, store *retrieval.Store, i
 			verifyRawBody(resp.RawBodyBase64, resp.BodyBytes, resp.BodySHA256, resp.Body, false) != nil {
 			fail("round-response-invalid")
 			return
+		}
+		if round == summary.ModelRounds && summary.ModelUsed && initial.Variant == primaryVariantForVersion(m.GatekeeperVersion) {
+			out.Facts.FinalModelRequestSHA256 = req.BodySHA256
 		}
 		last = resp.Body
 		var response retrievalResponseAudit

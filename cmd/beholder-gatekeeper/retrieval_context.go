@@ -65,7 +65,7 @@ func buildRetrievalDecisionInput(request localDecisionRequest, aliases map[strin
 	}
 	if capture == nil {
 		var err error
-		capture, err = openTranscriptCapture(request.TranscriptPath)
+		capture, err = openDecisionCapture(request)
 		if err != nil {
 			return fail("related-context-unavailable")
 		}
@@ -74,7 +74,10 @@ func buildRetrievalDecisionInput(request localDecisionRequest, aliases map[strin
 	if capture.path != request.TranscriptPath || capture.file == nil {
 		return fail("retrieval-snapshot-identity-mismatch")
 	}
-	source.TranscriptSnapshot = transcriptSnapshot{Source: "codex-session-jsonl", CaptureBoundary: "file-prefix-at-request-admission", FileBytesAtOpen: capture.info.Size(), FileModifiedAtOpen: capture.info.ModTime().UTC()}
+	source.TranscriptSnapshot = transcriptSnapshot{Source: request.snapshotSource(), CaptureBoundary: "file-prefix-at-request-admission", FileBytesAtOpen: capture.info.Size(), FileModifiedAtOpen: capture.info.ModTime().UTC()}
+	if retrieval.IsNativeHookSnapshot(request.snapshotSource()) {
+		source.TranscriptSnapshot.CaptureBoundary = "native-hook-receipts-at-tool-invocation"
+	}
 	if match := codexTaskIDPattern.FindStringSubmatch(request.TranscriptPath); len(match) == 2 {
 		source.TranscriptSnapshot.TaskID = match[1]
 	}
@@ -98,7 +101,11 @@ func buildRetrievalDecisionInput(request localDecisionRequest, aliases map[strin
 	if err != nil {
 		return fail("model-request-build-failed")
 	}
-	store, err := retrieval.Freeze(ctx, io.NewSectionReader(capture.file, 0, capture.info.Size()), string(requestBytes), request.RequestID)
+	format := retrieval.IndexedFormat
+	if request.snapshotSource() == "agy-session-jsonl" {
+		format = retrieval.AgyIndexedFormat
+	}
+	store, err := retrieval.FreezeFormat(ctx, format, io.NewSectionReader(capture.file, 0, capture.info.Size()), string(requestBytes), request.RequestID)
 	if err != nil {
 		clear(requestBytes)
 		if ctx.Err() != nil {
@@ -112,11 +119,15 @@ func buildRetrievalDecisionInput(request localDecisionRequest, aliases map[strin
 		return fail("retrieval-snapshot-read-failed")
 	}
 	target := externalizeTarget(request.ActualRequest, aliases)
+	coverage := ""
+	if s := request.HarnessSnapshot; s != nil && s.FirstStep > 0 {
+		coverage = "History starts at the first locally observed user turn. Earlier unobserved turns are unavailable."
+	}
 	initial, err := json.Marshal(struct {
 		Pending verifiedExternalTarget `json:"pending_request"`
 	}{verifiedExternalTarget{
 		VerificationScope: actualRequestVerification, Surface: target.Surface, Operation: target.Operation, TargetKind: target.TargetKind,
-		TargetID: target.TargetID, TargetAlias: target.TargetAlias, KeyFingerprint: target.KeyFingerprint, RemoteUser: target.RemoteUser, HostKeyFingerprint: target.HostKeyFingerprint}})
+		TargetID: target.TargetID, TargetAlias: target.TargetAlias, KeyFingerprint: target.KeyFingerprint, RemoteUser: target.RemoteUser, HostKeyFingerprint: target.HostKeyFingerprint, HistoryCoverage: coverage}})
 	if err != nil {
 		_ = store.Close()
 		clear(requestBytes)
@@ -126,7 +137,7 @@ func buildRetrievalDecisionInput(request localDecisionRequest, aliases map[strin
 	source.TranscriptSnapshot.ScannedEvents = store.Count()
 	source.TranscriptSnapshot.ScannedContentSHA256 = store.SourceDigest()
 
-	source.Retrieval = &retrievalSourceEvidence{SchemaVersion: 2, StorageFormat: retrieval.IndexedFormat, SnapshotID: store.ID(), SessionFile: retrievalSnapshotName, RequestFile: retrievalRequestName,
+	source.Retrieval = &retrievalSourceEvidence{SchemaVersion: 2, StorageFormat: format, SnapshotID: store.ID(), SessionFile: retrievalSnapshotName, RequestFile: retrievalRequestName,
 		ToolsSHA256: digestValue(retrieval.Tools()), InitialInput: append(json.RawMessage(nil), initial...), Selection: "model-selected exact original records; no prefetch, history summary or relevance ranking"}
 	metrics.InputBytes = len(initial)
 	source.SelectionMetrics = metrics

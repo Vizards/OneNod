@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Vizards/OneNod/cmd/beholder-gatekeeper/internal/retrieval"
 	"io"
 	"os"
 	"path/filepath"
@@ -58,6 +59,7 @@ type sourceAuditRecord struct {
 	RequesterContext      json.RawMessage       `json:"onenod_requester_context"`
 	CollectorError        *string               `json:"collector_error"`
 	TranscriptSnapshot    struct {
+		Source               string `json:"source"`
 		TaskID               string `json:"codex_task_id"`
 		CaptureBoundary      string `json:"capture_boundary"`
 		FileBytesAtOpen      int64  `json:"file_bytes_at_open"`
@@ -162,6 +164,7 @@ type bundleFacts struct {
 	PayloadDigest             string `json:"payload_digest,omitempty"`
 	OperationTargetSHA256     string `json:"operation_target_sha256,omitempty"`
 	ModelRequestSHA256        string `json:"model_request_sha256,omitempty"`
+	FinalModelRequestSHA256   string `json:"final_model_request_sha256,omitempty"`
 	ModelDecision             string `json:"model_decision,omitempty"`
 	ModelReason               string `json:"model_reason,omitempty"`
 	ComparisonRequestSHA256   string `json:"comparison_request_sha256,omitempty"`
@@ -285,9 +288,10 @@ func inspectBundle(root, evidenceID string, allIndex []indexRecord) bundleInspec
 				manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v13" ||
 				manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v14" ||
 				manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v15" ||
-				dualShadowVersion(manifestValue.GatekeeperVersion) {
+				variantTaggedVersion(manifestValue.GatekeeperVersion) {
 				fallbackSource := source.CollectorError != nil && strings.HasPrefix(*source.CollectorError, "evidence-")
-				if (source.LocalRequest.Mode == "shadow" || source.LocalRequest.Mode == "shadow-submit" ||
+				nativeSnapshot := isRetrieval && source.LocalRequest.TranscriptPath == "" && (source.TranscriptSnapshot.Source == "agy-session-jsonl" || retrieval.IsNativeHookSnapshot(source.TranscriptSnapshot.Source))
+				if !nativeSnapshot && (source.LocalRequest.Mode == "shadow" || source.LocalRequest.Mode == "shadow-submit" ||
 					source.LocalRequest.Mode == "authoritative") &&
 					(source.TranscriptSnapshot.TaskID == "" ||
 						!strings.HasSuffix(source.LocalRequest.TranscriptPath, source.TranscriptSnapshot.TaskID+".jsonl")) {
@@ -304,12 +308,14 @@ func inspectBundle(root, evidenceID string, allIndex []indexRecord) bundleInspec
 						source.TranscriptSnapshot.RetainedCandidates > 256)) {
 					result.Errors = append(result.Errors, "transcript-snapshot-invalid")
 				}
+				validRetrievalBoundary := isRetrieval && (source.TranscriptSnapshot.CaptureBoundary == "file-prefix-at-request-admission" ||
+					(nativeSnapshot && retrieval.IsNativeHookSnapshot(source.TranscriptSnapshot.Source) && source.TranscriptSnapshot.CaptureBoundary == "native-hook-receipts-at-tool-invocation"))
 				if (manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v12" ||
 					manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v13" ||
 					manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v14" ||
 					manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v15" ||
-					dualShadowVersion(manifestValue.GatekeeperVersion)) && !fallbackSource &&
-					((source.TranscriptSnapshot.CaptureBoundary != "file-size-at-open" && !(isRetrieval && source.TranscriptSnapshot.CaptureBoundary == "file-prefix-at-request-admission")) ||
+					variantTaggedVersion(manifestValue.GatekeeperVersion)) && !fallbackSource &&
+					((source.TranscriptSnapshot.CaptureBoundary != "file-size-at-open" && !validRetrievalBoundary) ||
 						source.TranscriptSnapshot.ScannedBytes != source.TranscriptSnapshot.FileBytesAtOpen) {
 					result.Errors = append(result.Errors, "transcript-causal-boundary-invalid")
 				}
@@ -317,7 +323,7 @@ func inspectBundle(root, evidenceID string, allIndex []indexRecord) bundleInspec
 					manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v13" ||
 					manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v14" ||
 					manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v15" ||
-					dualShadowVersion(manifestValue.GatekeeperVersion)) &&
+					variantTaggedVersion(manifestValue.GatekeeperVersion)) &&
 					!isRetrieval && !modelContextProvenanceValid(source.SelectedModelInput) {
 					result.Errors = append(result.Errors, "context-provenance-invalid")
 				}
@@ -354,7 +360,7 @@ func inspectBundle(root, evidenceID string, allIndex []indexRecord) bundleInspec
 		if !decodeBundleRecord(bundle, "02-model-request.json", &modelRequest) ||
 			modelRequest.SchemaVersion != 1 || modelRequest.RecordType != "beholder_model_request" ||
 			modelRequest.EvidenceID != evidenceID ||
-			(dualShadowVersion(manifestValue.GatekeeperVersion) &&
+			(variantTaggedVersion(manifestValue.GatekeeperVersion) &&
 				modelRequest.Variant != primaryVariantForVersion(manifestValue.GatekeeperVersion)) {
 			result.Errors = append(result.Errors, "model-request-identity-mismatch")
 		} else {
@@ -362,6 +368,14 @@ func inspectBundle(root, evidenceID string, allIndex []indexRecord) bundleInspec
 			if err := verifyRawBody(modelRequest.RawBodyBase64, modelRequest.BodyBytes,
 				modelRequest.BodySHA256, modelRequest.Body, redactedStages["02-model-request.json"]); err != nil {
 				result.Errors = append(result.Errors, "model-request-"+err.Error())
+			}
+			if !isWorker && manifestValue.SchemaVersion == 3 && modelRequest.RequestSent {
+				var body struct {
+					Thinking struct{ Type string } `json:"thinking"`
+				}
+				if json.Unmarshal(modelRequest.Body, &body) != nil || body.Thinking.Type != "disabled" {
+					result.Errors = append(result.Errors, "primary-thinking-mode-mismatch")
+				}
 			}
 			if !isWorker && modelRequest.RequestSent && !modelInputMatches(source.SelectedModelInput, modelRequest.Body, manifestValue.GatekeeperVersion) {
 				result.Errors = append(result.Errors, "selected-model-input-mismatch")
@@ -377,7 +391,7 @@ func inspectBundle(root, evidenceID string, allIndex []indexRecord) bundleInspec
 		if !decodeBundleRecord(bundle, "03-model-response.json", &modelResponse) ||
 			modelResponse.SchemaVersion != 1 || modelResponse.RecordType != "beholder_model_response" ||
 			modelResponse.EvidenceID != evidenceID ||
-			(dualShadowVersion(manifestValue.GatekeeperVersion) &&
+			(variantTaggedVersion(manifestValue.GatekeeperVersion) &&
 				modelResponse.Variant != primaryVariantForVersion(manifestValue.GatekeeperVersion)) {
 			result.Errors = append(result.Errors, "model-response-identity-mismatch")
 		} else {
@@ -397,7 +411,7 @@ func inspectBundle(root, evidenceID string, allIndex []indexRecord) bundleInspec
 			if (manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v13" ||
 				manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v14" ||
 				manifestValue.GatekeeperVersion == "e2-auditable-dogfood-v15" ||
-				dualShadowVersion(manifestValue.GatekeeperVersion)) && modelResponse.ModelCalled {
+				variantTaggedVersion(manifestValue.GatekeeperVersion)) && modelResponse.ModelCalled {
 				expectedTransport := expectedProviderTransport(manifestValue.GatekeeperVersion, modelRequest.Endpoint)
 				if modelResponse.ModelTransport != expectedTransport {
 					result.Errors = append(result.Errors, "model-transport-identity-mismatch")
@@ -411,7 +425,10 @@ func inspectBundle(root, evidenceID string, allIndex []indexRecord) bundleInspec
 
 	var comparisonRequest modelRequestAuditRecord
 	var comparisonResponse modelResponseAuditRecord
-	if dualShadowVersion(manifestValue.GatekeeperVersion) {
+	if manifestValue.SchemaVersion >= 2 {
+		result.Facts.PrimaryLatencyMS = modelResponse.LatencyMS
+	}
+	if manifestValue.SchemaVersion == 2 && variantTaggedVersion(manifestValue.GatekeeperVersion) {
 		comparisonRequestName, comparisonResponseName := comparisonStageNames(
 			manifestValue.GatekeeperVersion,
 		)
@@ -449,7 +466,6 @@ func inspectBundle(root, evidenceID string, allIndex []indexRecord) bundleInspec
 		} else {
 			result.Facts.ComparisonDecision = comparisonResponse.Decision
 			result.Facts.ComparisonReason = comparisonResponse.Reason
-			result.Facts.PrimaryLatencyMS = modelResponse.LatencyMS
 			result.Facts.ComparisonLatencyMS = comparisonResponse.LatencyMS
 			if err := verifyRawBody(comparisonResponse.RawBodyBase64, comparisonResponse.BodyBytes,
 				comparisonResponse.BodySHA256, comparisonResponse.Body, redactedStages[comparisonResponseName]); err != nil {
@@ -781,7 +797,7 @@ func expectedProviderTransport(gatekeeperVersion, endpoint string) string {
 	if workerContextVersion(gatekeeperVersion) {
 		return "worker"
 	}
-	if gatekeeperVersion == "e2-authoritative-dogfood-v34" {
+	if gatekeeperVersion == "e2-authoritative-dogfood-v34" || gatekeeperVersion == singleDecisionVersion {
 		if providercontract.UsesConfiguredSystemCurl(endpoint, endpoint) {
 			return "system-curl"
 		}
@@ -933,7 +949,7 @@ func inspectIndex(
 		switch entry.Phase {
 		case "model-decision":
 			modelEvents++
-			if (dualShadowVersion(manifestValue.GatekeeperVersion) &&
+			if (variantTaggedVersion(manifestValue.GatekeeperVersion) &&
 				entry.Variant != primaryVariantForVersion(manifestValue.GatekeeperVersion)) ||
 				entry.Decision != response.Decision || entry.Reason != response.Reason ||
 				entry.ResponseShape != response.ResponseShape || entry.ModelCalled == nil ||
@@ -943,7 +959,7 @@ func inspectIndex(
 			}
 		case "model-comparison":
 			comparisonEvents++
-			if entry.Variant != comparisonVariantForVersion(manifestValue.GatekeeperVersion) ||
+			if manifestValue.SchemaVersion != 2 || entry.Variant != comparisonVariantForVersion(manifestValue.GatekeeperVersion) ||
 				entry.Decision != comparison.Decision ||
 				entry.Reason != comparison.Reason || entry.ResponseShape != comparison.ResponseShape ||
 				entry.ModelCalled == nil || *entry.ModelCalled != comparison.ModelCalled ||
@@ -963,7 +979,7 @@ func inspectIndex(
 		result.Errors = append(result.Errors, "model-index-event-count")
 	}
 	_, comparisonResponseName := comparisonStageNames(manifestValue.GatekeeperVersion)
-	if dualShadowVersion(manifestValue.GatekeeperVersion) &&
+	if variantTaggedVersion(manifestValue.GatekeeperVersion) &&
 		manifestValue.Files[comparisonResponseName] != nil && comparisonEvents != 1 {
 		result.Errors = append(result.Errors, "comparison-index-event-count")
 	}
@@ -977,7 +993,7 @@ func inspectIndex(
 			result.Errors = append(result.Errors, "latest-index-manifest-mismatch")
 		}
 	} else if manifestValue.Files["03-model-response.json"] != nil ||
-		(dualShadowVersion(manifestValue.GatekeeperVersion) &&
+		(variantTaggedVersion(manifestValue.GatekeeperVersion) &&
 			manifestValue.Files[comparisonResponseName] != nil) ||
 		manifestValue.Files["04-human-outcome.json"] != nil {
 		result.Errors = append(result.Errors, "index-events-missing")
@@ -1014,10 +1030,10 @@ func strictAuditableVersion(version string) bool {
 	return version == "e2-auditable-dogfood-v10" || version == "e2-auditable-dogfood-v11" ||
 		version == "e2-auditable-dogfood-v12" || version == "e2-auditable-dogfood-v13" ||
 		version == "e2-auditable-dogfood-v14" || version == "e2-auditable-dogfood-v15" ||
-		dualShadowVersion(version)
+		variantTaggedVersion(version)
 }
 
-func dualShadowVersion(version string) bool {
+func variantTaggedVersion(version string) bool {
 	return version == "e2-dual-shadow-dogfood-v17" ||
 		version == "e2-dual-shadow-r7-benchmark-v18" ||
 		version == "e2-r8-provenance-focused-benchmark-v19" ||
@@ -1069,7 +1085,7 @@ func modelContextProvenanceValid(raw json.RawMessage) bool {
 	if header.SchemaVersion == 2 {
 		return threeDomainModelContextProvenanceValid(raw)
 	}
-	if header.SchemaVersion == 3 || header.SchemaVersion == 4 || header.SchemaVersion == 5 {
+	if header.SchemaVersion >= 3 && header.SchemaVersion <= modelcontract.UserRoleSchema {
 		return chronologicalThreeDomainModelContextProvenanceValid(raw)
 	}
 	if header.SchemaVersion != 0 && header.SchemaVersion != 1 {
@@ -1093,12 +1109,12 @@ func modelContextProvenanceValid(raw json.RawMessage) bool {
 		return false
 	}
 	for _, message := range input.HumanIntent.PriorMessages {
-		if message.Source != "human-message" || message.TrustClass != "human-authored" {
+		if message.Source != modelcontract.LegacyUserSource || message.TrustClass != modelcontract.LegacyUserTrustClass {
 			return false
 		}
 	}
 	for _, context := range input.AgentContext.AmbientContext {
-		if context.Source == "" || context.TrustClass == "" || context.TrustClass == "human-authored" {
+		if context.Source == "" || context.TrustClass == "" || context.TrustClass == modelcontract.LegacyUserTrustClass {
 			return false
 		}
 	}
@@ -1135,14 +1151,14 @@ func threeDomainModelContextProvenanceValid(raw json.RawMessage) bool {
 	}
 	if json.Unmarshal(raw, &input) != nil ||
 		input.UserMessages.Current.Source != "managed-current-user-prompt" ||
-		input.UserMessages.Current.TrustClass != "human-authored" ||
+		input.UserMessages.Current.TrustClass != modelcontract.LegacyUserTrustClass ||
 		input.CoreVerifiedFacts.ActualRequest.VerificationScope != "operation-and-target-bound-by-core" ||
 		input.CoreVerifiedFacts.CapturedContext.CurrentToolCall.Source != "managed-pre-tool-use" ||
 		input.CoreVerifiedFacts.CapturedContext.CurrentToolCall.TrustClass != "core-captured" {
 		return false
 	}
 	for _, value := range input.UserMessages.Prior {
-		if value.Source != "human-message" || value.TrustClass != "human-authored" {
+		if value.Source != modelcontract.LegacyUserSource || value.TrustClass != modelcontract.LegacyUserTrustClass {
 			return false
 		}
 	}
@@ -1152,7 +1168,7 @@ func threeDomainModelContextProvenanceValid(raw json.RawMessage) bool {
 		input.CoreVerifiedFacts.CapturedContext.AmbientContext,
 	} {
 		for _, value := range values {
-			if value.Source == "" || value.TrustClass == "" || value.TrustClass == "human-authored" {
+			if value.Source == "" || value.TrustClass == "" || value.TrustClass == modelcontract.LegacyUserTrustClass {
 				return false
 			}
 		}
@@ -1313,13 +1329,19 @@ func auditEvidenceWithRecordRoot(root, recordRoot string, output io.Writer) erro
 				summary.Totals["model_human_disagreements"]++
 			}
 		}
-		if inspection.Facts.ModelRequestSHA256 != "" && inspection.Facts.ModelDecision != "" {
-			if requestDecisions[inspection.Facts.ModelRequestSHA256] == nil {
-				requestDecisions[inspection.Facts.ModelRequestSHA256] = map[string]bool{}
-				requestVersions[inspection.Facts.ModelRequestSHA256] = map[string]bool{}
+		digest := inspection.Facts.ModelRequestSHA256
+		if retrievalVersion(inspection.GatekeeperVersion) {
+			// The initial request contains only the target. Compare the input
+			// that includes the evidence actually delivered to the model.
+			digest = inspection.Facts.FinalModelRequestSHA256
+		}
+		if digest != "" && inspection.Facts.ModelDecision != "" {
+			if requestDecisions[digest] == nil {
+				requestDecisions[digest] = map[string]bool{}
+				requestVersions[digest] = map[string]bool{}
 			}
-			requestDecisions[inspection.Facts.ModelRequestSHA256][inspection.Facts.ModelDecision] = true
-			requestVersions[inspection.Facts.ModelRequestSHA256][inspection.GatekeeperVersion] = true
+			requestDecisions[digest][inspection.Facts.ModelDecision] = true
+			requestVersions[digest][inspection.GatekeeperVersion] = true
 		}
 	}
 	decisionRecordsByRequest := map[string]int{}
