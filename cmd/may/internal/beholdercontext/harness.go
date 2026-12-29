@@ -157,12 +157,12 @@ func decodeDSHHook(raw []byte) (harnessEvent, error) {
 }
 
 func relayEvent(socket, kind string, event harnessEvent) bool {
-	conn, err := net.DialTimeout("unix", socket, time.Second)
+	conn, err := net.DialTimeout("unix", socket, 1500*time.Millisecond)
 	if err != nil {
 		return false
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	_ = conn.SetDeadline(time.Now().Add(2500 * time.Millisecond))
 	request := struct {
 		Version int          `json:"schema_version"`
 		Kind    string       `json:"kind"`

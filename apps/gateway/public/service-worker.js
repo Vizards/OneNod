@@ -119,16 +119,21 @@ async function clearAppBadge() {
 }
 
 async function focusOrOpenApp(url) {
+  const targetUrl = new URL(url, self.location.origin);
   const clients = await self.clients.matchAll({ includeUncontrolled: true, type: "window" });
   const sameOrigin = clients.filter(
     (client) => new URL(client.url).origin === self.location.origin,
   );
   const target =
-    sameOrigin.find((client) => client.url === url) ??
+    sameOrigin.find((client) => client.url === targetUrl.href) ??
+    sameOrigin.find((client) => {
+      const current = new URL(client.url);
+      return current.pathname === targetUrl.pathname && current.search === targetUrl.search;
+    }) ??
     sameOrigin.find((client) => client.focused) ??
     sameOrigin.find((client) => client.visibilityState === "visible") ??
     sameOrigin[0];
-  if (!target) return self.clients.openWindow(url);
+  if (!target) return self.clients.openWindow(targetUrl.href);
 
   let active = target;
   try {
@@ -136,9 +141,28 @@ async function focusOrOpenApp(url) {
   } catch {
     // macOS/Chrome may decline to switch Spaces. Navigation is still useful.
   }
+  const currentUrl = new URL(active.url || target.url, self.location.origin);
+  if (
+    currentUrl.origin === targetUrl.origin &&
+    currentUrl.pathname === targetUrl.pathname &&
+    currentUrl.search === targetUrl.search
+  ) {
+    if (typeof active.postMessage === "function") {
+      try {
+        active.postMessage({
+          hash: targetUrl.hash,
+          type: "onenod:focus-request",
+          url: targetUrl.href,
+        });
+      } catch {
+        // Best-effort focus handoff; the visible client remains active without reloading.
+      }
+    }
+    return active;
+  }
   let navigated;
   try {
-    navigated = await active.navigate(url);
+    navigated = await active.navigate(targetUrl.href);
   } catch {
     return active;
   }

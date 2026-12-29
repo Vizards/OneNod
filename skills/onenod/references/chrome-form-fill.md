@@ -36,6 +36,32 @@ Use the same session and tab when the login redirects in place.
 `submit_dispatched` only confirms the click was dispatched. If the connection
 drops during submission, check the current page before retrying.
 
+## Approve and click an OAuth or confirmation page
+
+When a CLI login or web workflow opens an OAuth consent, device-code
+confirmation, or similar confirmation page in Chrome, use `probe --inspect` and
+`click` instead of asking for raw browser automation:
+
+```sh
+form-fill probe --url-prefix 'https://example.org/oauth' --inspect
+form-fill click --url-prefix 'https://example.org/oauth' \
+  --selector 'button[type="submit"]'
+```
+
+- Use `--url-prefix` when the OAuth page carries dynamic query parameters
+  (`state`, `code_challenge`, `redirect_uri`). If multiple tabs match, pass
+  `--session` and `--tab` from `probe`.
+- Pass `--checkbox CSS` (repeatable) for required consent checkboxes and
+  `--input CSS VALUE` (repeatable) only for non-secret inputs such as device
+  verification codes. `click` rejects `input[type=password]`; use `fill` with
+  an `op://Agent/...` reference for passwords.
+- `click` reads the real page origin, path, title, OAuth parameters, visible
+  page summary, and button label from Chrome, requests an interactive Passkey
+  approval on OneNod (`system.auth` `browser.action`), and clicks only if the
+  exact tab, document, URL, and controls remain unchanged. `action_dispatched`
+  confirms the click was dispatched; verify the CLI or destination page
+  completed.
+
 If the CLI reports `no_extension_connected`, check that the native host is
 registered for Chrome and the extension is enabled in the intended profile.
 Click its toolbar icon to reconnect. For `no_matching_tab`, check the profile

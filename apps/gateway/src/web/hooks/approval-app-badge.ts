@@ -9,6 +9,12 @@ export function useApprovalAppBadge(enabled: boolean): number {
     enabled,
     queryKey: ["requests"],
     queryFn: () => getRequests(undefined, true),
+    // A Mac can withdraw its check or system auth while the phone's event stream is offline.
+    refetchInterval: (query) => query.state.data?.requests.some(
+      (request) =>
+        (request.action === "system.auth.check" || request.action === "system.auth") &&
+        request.status === "pending",
+    ) ? 5_000 : false,
   });
   const enrollments = useQuery({
     enabled,

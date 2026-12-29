@@ -1,11 +1,11 @@
 import { BeholderReviewLink } from "../components/beholder-diagnostic.js";
 import { startAuthentication } from "../utils/passkey";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo } from "react";
+import { useLocation } from "@tanstack/react-router";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type {
   ApplicationRecognition,
   RequestSummary,
-  SshAuthorizationDuration,
 } from "@onenod/protocol";
 
 import {
@@ -42,9 +42,6 @@ import {
   formatDateTime,
   isPast,
   isRefreshableDecisionError,
-  secretAuthorizationDurations,
-  sshAuthorizationDurationCopy,
-  sshAuthorizationDurations,
   toErrorMessage,
 } from "../utils/presentation";
 
@@ -60,12 +57,12 @@ export function RequestsPage() {
     queryFn: getRequesterEnrollments,
   });
   useSessionExpiryRecovery(requests.error ?? enrollments.error);
-  const refreshQueue = (): void => {
+  const refreshQueue = useCallback((): void => {
     void Promise.all([
       queryClient.invalidateQueries({ queryKey: ["requests"] }),
       queryClient.invalidateQueries({ queryKey: ["requester-enrollments"] }),
     ]);
-  };
+  }, [queryClient]);
   const serverTime = requests.data?.serverTime ?? enrollments.data?.serverTime;
   const now = useServerClock(serverTime, refreshQueue);
   const pendingRequests =
@@ -91,7 +88,7 @@ export function RequestsPage() {
     [enrollments.data?.enrollments, requests.data?.requests],
   );
   useExpiryRefresh(deadlines, now, refreshQueue);
-  useRequestDeepLinkFocus(requests.isSuccess);
+  useRequestDeepLinkFocus(requests.isSuccess, pendingRequests);
 
   return (
     <section aria-labelledby="requests-title">
@@ -156,16 +153,58 @@ export function RequestsPage() {
   );
 }
 
-function useRequestDeepLinkFocus(ready: boolean): void {
+function useRequestDeepLinkFocus(
+  ready: boolean,
+  pendingRequests: RequestSummary[],
+): void {
+  const locationHash = useLocation({ select: (location) => location.hash });
+  const normalizedHash = locationHash
+    ? locationHash.startsWith("#")
+      ? locationHash
+      : `#${locationHash}`
+    : "";
+  const [targetHash, setTargetHash] = useState(() =>
+    normalizedHash.startsWith("#request-") ? normalizedHash : "",
+  );
+
   useEffect(() => {
-    if (!ready || !window.location.hash.startsWith("#request-")) return;
+    if (normalizedHash.startsWith("#request-")) {
+      setTargetHash(normalizedHash);
+    }
+  }, [normalizedHash]);
+
+  useEffect(() => {
+    const handleFocusEvent = (event: Event): void => {
+      const detail = (event as CustomEvent<{ hash?: unknown }>).detail;
+      if (typeof detail?.hash === "string" && detail.hash.startsWith("#request-")) {
+        setTargetHash(detail.hash);
+      }
+    };
+    window.addEventListener("onenod:focus-request", handleFocusEvent);
+    return () => {
+      window.removeEventListener("onenod:focus-request", handleFocusEvent);
+    };
+  }, []);
+
+  const targetRequestId = targetHash.startsWith("#request-")
+    ? targetHash.slice("#request-".length)
+    : "";
+  const targetPresent = Boolean(
+    targetRequestId &&
+      pendingRequests.some((request) => request.requestId === targetRequestId),
+  );
+
+  useEffect(() => {
+    if (!ready || !targetHash.startsWith("#request-") || !targetPresent) return;
     const frame = window.requestAnimationFrame(() => {
-      const target = document.getElementById(window.location.hash.slice(1));
-      target?.scrollIntoView({ behavior: "smooth", block: "center" });
-      target?.focus({ preventScroll: true });
+      const target = document.getElementById(targetHash.slice(1));
+      if (!target) return;
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+      target.focus({ preventScroll: true });
+      setTargetHash("");
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [ready]);
+  }, [ready, targetHash, targetPresent]);
 }
 
 function RequesterEnrollmentCard({
@@ -282,7 +321,6 @@ function LockModeControl() {
         queryClient.invalidateQueries({ queryKey: ["human-state"] }),
         queryClient.invalidateQueries({ queryKey: ["requests"] }),
         queryClient.invalidateQueries({ queryKey: ["management"] }),
-        queryClient.invalidateQueries({ queryKey: ["authorization-summary"] }),
       ]);
     },
   });
@@ -356,10 +394,113 @@ function RequestCard({ now, request }: { now: number; request: RequestSummary })
       <h2 className="text-lg font-semibold leading-6 tracking-[-0.02em] [overflow-wrap:anywhere]">
         {approvalQuestion(request)}
       </h2>
+      {request.action === "system.auth" && request.systemAuth ? (
+        <div className="mt-3 grid gap-2.5 rounded-control bg-muted px-3 py-3 text-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="min-w-0 font-medium [overflow-wrap:anywhere]">
+              {request.systemAuth.kind === "macos.sudo"
+                ? `sudo${request.systemAuth.targetUser ? ` as ${request.systemAuth.targetUser}` : ""}`
+                : request.systemAuth.kind === "browser.action"
+                  ? `${request.systemAuth.origin ?? ""}${request.systemAuth.path ?? ""}`
+                  : request.systemAuth.initiator ?? "macOS system dialog"}
+            </span>
+            <code className="font-mono text-base font-semibold tracking-wider">
+              {request.requestId.slice(0, 8).toUpperCase()}
+            </code>
+          </div>
+          {request.systemAuth.kind === "macos.sudo" && request.systemAuth.command ? (
+            <>
+              <pre className="overflow-x-auto rounded-control border border-subtle bg-background/70 px-2.5 py-2 font-mono text-xs leading-5 text-foreground whitespace-pre-wrap break-all">
+                {request.systemAuth.command}
+              </pre>
+              {request.systemAuth.cwd ? (
+                <p className="font-mono text-xs text-secondary [overflow-wrap:anywhere]">
+                  Directory: {request.systemAuth.cwd}
+                </p>
+              ) : null}
+            </>
+          ) : null}
+          {request.systemAuth.kind === "browser.action" ? (
+            <>
+              {request.systemAuth.pageTitle ? (
+                <p className="text-sm font-medium leading-5 text-foreground [overflow-wrap:anywhere]">
+                  {request.systemAuth.pageTitle}
+                </p>
+              ) : null}
+              {request.systemAuth.oauthClient || request.systemAuth.oauthScopes || request.systemAuth.oauthRedirectHost ? (
+                <div className="grid gap-1 rounded-control border border-subtle bg-background/60 px-2.5 py-2 text-xs text-secondary [overflow-wrap:anywhere]">
+                  {request.systemAuth.oauthClient ? (
+                    <span>OAuth client: <strong className="font-mono text-foreground">{request.systemAuth.oauthClient}</strong></span>
+                  ) : null}
+                  {request.systemAuth.oauthScopes ? (
+                    <span>Requested scope: <span className="text-foreground">{request.systemAuth.oauthScopes}</span></span>
+                  ) : null}
+                  {request.systemAuth.oauthRedirectHost ? (
+                    <span>Redirect host: <span className="font-mono text-foreground">{request.systemAuth.oauthRedirectHost}</span></span>
+                  ) : null}
+                </div>
+              ) : null}
+              {request.systemAuth.inputsSummary ? (
+                <p className="font-mono text-xs text-foreground [overflow-wrap:anywhere]">
+                  Input: {request.systemAuth.inputsSummary}
+                </p>
+              ) : null}
+              {request.systemAuth.pageSummary ? (
+                <p className="text-xs leading-5 text-secondary [overflow-wrap:anywhere]">
+                  {request.systemAuth.pageSummary}
+                </p>
+              ) : null}
+            </>
+          ) : null}
+          {request.systemAuth.reason ? (
+            <p className="text-sm leading-5 text-foreground [overflow-wrap:anywhere]">
+              {request.systemAuth.reason}
+            </p>
+          ) : null}
+          {request.systemAuth.scopeSummary ? (
+            <p className="text-xs leading-5 text-warning [overflow-wrap:anywhere]">
+              Scope: {request.systemAuth.scopeSummary}
+            </p>
+          ) : null}
+          {request.systemAuth.initiatorSigningId ? (
+            <p className="font-mono text-[11px] text-secondary [overflow-wrap:anywhere]">
+              {request.systemAuth.initiatorVerified ? "Verified signature" : "Observed process (unverified correlation)"}
+              {request.systemAuth.initiatorTeamId ? ` · ${request.systemAuth.initiatorTeamId}` : ""}
+              {` · ${request.systemAuth.initiatorSigningId}`}
+            </p>
+          ) : null}
+          {request.systemAuth.vaultItemTitle ? (
+            <p className="text-xs text-secondary [overflow-wrap:anywhere]">
+              Sealed Vault item: {request.systemAuth.vaultItemTitle}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+      {request.action === "system.auth.check" ? (
+        <>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-control bg-muted px-3 py-2">
+            <span className="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">
+              {request.requesterName}
+            </span>
+            <code className="font-mono text-base font-semibold tracking-wider">
+              {request.requestId.slice(0, 8).toUpperCase()}
+            </code>
+          </div>
+          <p className="mt-3 text-sm leading-5 text-secondary">
+            Match the code in the request. Approval covers one encrypted challenge.
+            No passwords, app sign-in, or administrator privileges.
+          </p>
+        </>
+      ) : null}
       <ApplicationIdentityDisclosure request={request} />
-      <BeholderReviewLink request={request} />
+      {request.action !== "system.auth.check" && request.action !== "system.auth" ? (
+        <BeholderReviewLink request={request} />
+      ) : null}
       <p className="mt-2 truncate text-xs text-secondary">
-        {request.requesterName} · {formatDateTime(request.createdAt)}
+        {request.action !== "system.auth.check" && request.action !== "system.auth"
+          ? request.requesterName + " · "
+          : ""}
+        {formatDateTime(request.createdAt)}
       </p>
       <div className="mt-4">
         {canDecide ? (
@@ -482,7 +623,6 @@ function DisclosureChevron() {
 }
 
 interface RequestDecisionInput {
-  authorizationDuration?: SshAuthorizationDuration;
   decision: ApprovalDecision;
 }
 
@@ -493,7 +633,6 @@ function useRequestDecision(requestId: string) {
       const challenge = await beginApprovalDecision(
         requestId,
         value.decision,
-        value.authorizationDuration,
       );
       const response = await startAuthentication({ optionsJSON: challenge.options });
       return verifyApprovalDecision(
@@ -508,7 +647,6 @@ function useRequestDecision(requestId: string) {
         queryClient.invalidateQueries({ queryKey: ["request", requestId] }),
         queryClient.invalidateQueries({ queryKey: ["requests"] }),
         queryClient.invalidateQueries({ queryKey: ["management"] }),
-        queryClient.invalidateQueries({ queryKey: ["authorization-summary"] }),
       ]);
     },
     onError: async (error) => {
@@ -541,13 +679,6 @@ function ApprovalControls({
   });
   const locked = humanState.data?.locked ?? false;
   const disabled = !canDecide || decision.isPending || locked;
-  const authorizationResource = request.authorizationScope?.resource;
-  const canRemember =
-    Boolean(authorizationResource) &&
-    request.client.identity.assurance === "verified-code-signature";
-  const authorizationDurations = authorizationResource === "secret"
-    ? secretAuthorizationDurations
-    : sshAuthorizationDurations;
 
   return (
     <div className="grid w-full grid-cols-2 gap-2 sm:ml-auto sm:max-w-[560px]">
@@ -569,65 +700,18 @@ function ApprovalControls({
               </span>
             )}
       </button>
-      <div className="flex min-w-0">
-        <button
-          type="button"
-          aria-label={`Approve ${request.targetLabel} once`}
-          title="Approve once with Passkey verification"
-          disabled={disabled}
-          onClick={() => decision.mutate({ decision: "approve" })}
-          className={`h-12 min-w-0 flex-1 whitespace-nowrap rounded-l-control bg-foreground px-4 text-sm font-medium text-background disabled:cursor-not-allowed disabled:opacity-50 ${
-            canRemember ? "" : "rounded-r-control"
-          }`}
-        >
-          {decision.isPending && decision.variables?.decision === "approve"
-            ? "Verifying…"
-            : "Approve"}
-        </button>
-        {canRemember ? (
-          <details className="group relative">
-            <summary
-              aria-label={`Choose how long to remember this ${
-                authorizationResource === "secret" ? "secret" : "SSH"
-              } approval`}
-              className="grid h-12 w-11 cursor-pointer list-none place-items-center rounded-r-control border-l border-background/20 bg-foreground text-background marker:content-none"
-            >
-              <DisclosureChevron />
-            </summary>
-            <div className="absolute bottom-[calc(100%+0.5rem)] right-0 z-50 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-card border border-subtle bg-surface p-1 shadow-2xl">
-              <p className="px-3 pb-1 pt-2 text-xs text-secondary">
-                Applies to the whole verified app.
-              </p>
-              <details className="px-3 pb-2 text-xs text-secondary">
-                <summary className="min-h-7 cursor-pointer list-none py-1 font-medium text-foreground underline decoration-subtle underline-offset-4 marker:content-none">
-                  Why?
-                </summary>
-                <p className="pb-1 leading-5">
-                  OneNod cannot distinguish tasks inside {request.client.application}.
-                  Any request with this same verified app signature on {request.requesterName}
-                  may use the selected resource while access is active.
-                </p>
-              </details>
-              {authorizationDurations.map((duration) => (
-                <button
-                  key={duration}
-                  type="button"
-                  disabled={disabled}
-                  onClick={() =>
-                    decision.mutate({
-                      authorizationDuration: duration,
-                      decision: "approve",
-                    })
-                  }
-                  className="block min-h-11 w-full rounded-control px-3 py-2 text-left text-sm hover:bg-muted disabled:opacity-50"
-                >
-                  {sshAuthorizationDurationCopy[duration]}
-                </button>
-              ))}
-            </div>
-          </details>
-        ) : null}
-      </div>
+      <button
+        type="button"
+        aria-label={`Approve ${request.targetLabel}`}
+        title="Approve once with Passkey verification"
+        disabled={disabled}
+        onClick={() => decision.mutate({ decision: "approve" })}
+        className="h-12 min-w-0 whitespace-nowrap rounded-control bg-foreground px-4 text-sm font-medium text-background disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        {decision.isPending && decision.variables?.decision === "approve"
+          ? "Verifying…"
+          : "Approve"}
+      </button>
     </div>
   );
 }

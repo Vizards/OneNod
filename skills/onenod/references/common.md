@@ -42,7 +42,7 @@ Agent consumer
   -> may or the OneNod SSH Agent
   -> requester signature from the Keychain helper
   -> public Gateway and approval state
-  -> human Passkey decision or remembered application authorization
+  -> human Passkey decision or Beholder review
   -> private Cloudflare Service Binding
   -> Executor and scoped 1Password Service Account
   -> Agent Vault
@@ -70,28 +70,28 @@ the SDK at account scope and can remember authorization, while OneNod binds its
 code path to the exact `Agent` Vault ID saved during setup. The per-user mode
 file is not an independent boundary against another same-user process.
 
-## Application-scoped approval semantics
+## Application identity semantics
 
 OneNod cannot reliably distinguish tasks or conversations inside Codex,
-Claude Code, or another Agent harness. A remembered approval therefore applies
-to the entire verified application on one enrolled requester Mac. Never
-describe a duration choice as authorizing only the current task, conversation,
-terminal command, or model invocation.
+Claude Code, or another Agent harness. Every human Passkey decision is
+one-time; remembered duration grants have been retired in favor of fresh
+Passkey approvals and Beholder automated review.
 
 On macOS, the stable Keychain helper traces live process ancestry and asks
-Security.framework to validate the running code. A verified Application scope
-is derived from Apple trust class, Team ID, signing identifier, and designated
-requirement—not from a process name, path, PID, Agent-brand list, or mutable
-display label. SSH and Git requests additionally carry their accepted Unix
-socket peer into the helper so the long-running OneNod SSH Agent cannot
-self-report the caller. The display name comes from signed application metadata;
-the cryptographic principal controls reuse.
+Security.framework to validate the running code. A verified Application
+identity is derived from Apple trust class, Team ID, signing identifier, and
+designated requirement—not from a process name, path, PID, Agent-brand list,
+or mutable display label. SSH and Git requests additionally carry their
+accepted Unix socket peer into the helper so the long-running OneNod SSH Agent
+cannot self-report the caller. The display name comes from signed application
+metadata; the PWA displays the signer, Team ID, and signing identifier so the
+human can recognize the calling runtime.
 
 Unsigned, invalid, unsupported, or unresolvable caller applications stop
-ancestry inheritance and receive only one-time approval. Third-party ad-hoc
-applications are also unverified. A verified scope additionally requires the
-OneNod transport itself to match the exact hardened ad-hoc build authorized by
-the stable Keychain helper. The official Release digest, architecture-specific
+ancestry inheritance and appear as unverified. Third-party ad-hoc applications
+are also unverified. Verified observation additionally requires the OneNod
+transport itself to match the exact hardened ad-hoc build authorized by the
+stable Keychain helper. The official Release digest, architecture-specific
 CDHash, designated requirement, and fixed role identifier are carried through
 an authenticated update transaction; paths, ownership, permissions, process
 names, and socket names are never substitutes for that identity. OneNod does
@@ -118,40 +118,15 @@ ceremonies: pause every same-user Agent harness and let the human handle any
 macOS dialogs. A byte-identical helper stays pinned across ordinary local
 updates, which require no Keychain prompt.
 
-A remembered secret approval is bound to the requester, application scope,
-exact item, exact field, and item version. Its supported lifetimes are until
-Lock mode or 4, 12, or 24 hours. Every task and session in that application can
-read that field while the grant remains active. A changed item version requires
-a new approval. Item mutations are never remembered.
-
-Unknown local applications receive only one-time approval because no stable
-application scope is available.
-
-A verified command-line runtime can itself be the Application principal. For
-example, a remembered grant shown for a signed Node runtime applies to every
-local program using that same signed runtime on the requester Mac, not just the
-Agent harness whose request happened to reveal it. The PWA shows the signer,
-Team ID, and signing identifier so the human can recognize this wider scope.
-
-The PWA **Access** tab lists every active remembered grant as one
-item/field-or-key, application, and requester tuple. It shows the end condition
-or time and lets the owner revoke each grant independently.
-
 ## SSH approval semantics
 
 The SSH Agent exposes public identities from supported SSH Key items in
 `Agent`; private keys remain in 1Password. The SSH Agent protocol carries the
 key and signing payload, not a task statement or remote command. A verified
 application identity describes the local signed application as a whole; the
-requester label separately identifies the enrolled device key.
-
-A remembered SSH approval is bound to the requester, whole application,
-running SSH Agent instance, key fingerprint, and item version. Supported
-lifetimes are until Lock mode, until SSH Agent exit, or 4, 12, or 24 hours.
-Every choice ends early when the local SSH Agent restarts; the Agent-exit choice
-has no earlier time deadline. None of these choices is scoped to a task or
-conversation. SSH authentication approves a signature, not the command later
-executed on the remote host.
+requester label separately identifies the enrolled device key. SSH
+authentication approves a single signature, not the command later executed on
+the remote host.
 
 Treat the user-visible authorization boundary as SSH connection authentication,
 with an actual private-key signature as the protocol-level trigger. Reusing an
@@ -184,10 +159,10 @@ Adding or revoking an owner Passkey requires fresh Passkey authentication, and
 the Gateway refuses to revoke the last registered Passkey. To replace one,
 register and successfully use the new Passkey before revoking the old one.
 
-Lock mode rejects new and pending operations without push, removes unconsumed
-encrypted payloads, and blocks remembered secret and SSH authority. Entering Lock
-mode only removes authority and therefore does not require a Passkey; leaving
-it expands authority again and requires a registered Passkey.
+Lock mode rejects new and pending operations without push and removes
+unconsumed encrypted payloads. Entering Lock mode only removes authority and
+therefore does not require a Passkey; leaving it expands authority again and
+requires a registered Passkey.
 
 ## Installed surfaces
 

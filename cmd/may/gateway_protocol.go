@@ -106,6 +106,7 @@ type credentialUseRequest struct {
 }
 
 type requestStatusResponse struct {
+	AuthorizedUntil     string `json:"authorized_until,omitempty"`
 	AuthorizationSource string `json:"authorization_source,omitempty"`
 	Error               string `json:"error,omitempty"`
 	ExpiresAt           string `json:"expires_at"`

@@ -42,8 +42,6 @@ The managed bare command calls the pinned official 1Password Shell Plugin
 commands run without a OneNod request. An authenticated command obtains the
 bound exact fields through the normal verified-application approval path and
 places the official Provisioner's environment only in the real child process.
-Remembered authorization has the same application, item, field, version, and
-expiry semantics as a direct `may` field read.
 
 Use `may plugin status` and `may plugin doctor <command>` for non-secret local
 diagnostics. `may plugin credential` changes only the selected non-secret item

@@ -4,25 +4,20 @@ import type {
   PublicKeyCredentialRequestOptionsJSON,
   RegistrationResponseJSON,
 } from "@simplewebauthn/browser";
-import type {
-  RequestDetail,
-  SshAuthorizationDuration,
-} from "@onenod/protocol";
+import type { RequestDetail } from "@onenod/protocol";
 
 import { DEFAULT_PASSKEY_LABEL } from "../passkey-identity";
 
 const CSRF_STORAGE_KEY = "onepassword-remote.csrf";
 
 export type {
-  ApprovalDecision, AuthorizationSummary, DeviceRegistrationInput, GatewaySystemHealthResponse,
+  ApprovalDecision, DeviceRegistrationInput, GatewaySystemHealthResponse,
   HumanCredentialSummary, HumanDeviceSummary, HumanManagement, HumanState,
   PaginatedRequestListResponse, RequesterEnrollment, RequesterSummary,
-  SecretAuthorizationSummary, SshAuthorizationSummary,
   VerifyDecisionResponse,
 } from "./api-types";
 import type {
   ApprovalDecision,
-  AuthorizationSummary,
   DeviceRegistrationInput,
   GatewaySystemHealthResponse,
   HumanManagement,
@@ -272,21 +267,6 @@ export async function getRequests(
   };
 }
 
-export async function getAuthorizationSummary(): Promise<AuthorizationSummary> {
-  const response = await fetchJson<{
-    active_count: number;
-    next_expiry_at?: string;
-    server_time: string;
-  }>("/v1/human/authorizations/summary");
-  return {
-    activeCount: response.active_count,
-    ...(response.next_expiry_at
-      ? { nextExpiryAt: response.next_expiry_at }
-      : {}),
-    serverTime: response.server_time,
-  };
-}
-
 export async function getRequest(requestId: string): Promise<RequestDetail> {
   const response = await fetchJson<unknown>(
     `/v1/human/requests/${encodeURIComponent(requestId)}`,
@@ -325,12 +305,8 @@ export async function getBeholderTrace(requestId: string): Promise<BeholderTrace
 export function beginApprovalDecision(
   requestId: string,
   decision: ApprovalDecision,
-  authorizationDuration?: SshAuthorizationDuration,
 ): Promise<WebAuthnOptionsEnvelope<PublicKeyCredentialRequestOptionsJSON>> {
   return postJson(`/v1/human/approvals/${encodeURIComponent(requestId)}/options`, {
-    ...(authorizationDuration
-      ? { authorization_duration: authorizationDuration }
-      : {}),
     decision,
   });
 }
@@ -366,38 +342,6 @@ export function verifyGatewayUnlock(
     challenge_id: challengeId,
     response,
   });
-}
-
-export function revokeSshAuthorization(
-  grantId: string,
-): Promise<{ ok: true; status: "revoked" }> {
-  return fetchJson(
-    `/v1/human/ssh-authorizations/${encodeURIComponent(grantId)}`,
-    {
-      body: "{}",
-      headers: {
-        "content-type": "application/json",
-        "x-csrf-token": readCsrfToken(),
-      },
-      method: "DELETE",
-    },
-  );
-}
-
-export function revokeSecretAuthorization(
-  grantId: string,
-): Promise<{ ok: true; status: "revoked" }> {
-  return fetchJson(
-    `/v1/human/secret-authorizations/${encodeURIComponent(grantId)}`,
-    {
-      body: "{}",
-      headers: {
-        "content-type": "application/json",
-        "x-csrf-token": readCsrfToken(),
-      },
-      method: "DELETE",
-    },
-  );
 }
 
 export function beginDeviceRevoke(

@@ -10,6 +10,11 @@ export const EXECUTOR_PROTOCOL_VERSION = "v1";
 export type ApprovalStatus =
   | "pending"
   | "authenticating"
+  | "checking"
+  | "verified"
+  | "cancelled"
+  | "failed"
+  | "unknown"
   | "submitting"
   | "approved"
   | "consumed"
@@ -21,6 +26,8 @@ export type ApprovalAction =
   | "catalog.search"
   | "credential.use"
   | "secret.read"
+  | "system.auth"
+  | "system.auth.check"
   | "process.run"
   | "item.create"
   | "item.patch"
@@ -54,6 +61,29 @@ export type ApplicationRecognition =
   | "first-approval"
   | "unverified";
 
+export interface SystemAuthSummary {
+  actionLabel?: string;
+  command?: string;
+  cwd?: string;
+  initiator?: string;
+  initiatorSigningId?: string;
+  initiatorTeamId?: string;
+  initiatorVerified?: boolean;
+  inputsSummary?: string;
+  kind: import("./v1.js").SystemAuthKind;
+  oauthClient?: string;
+  oauthRedirectHost?: string;
+  oauthScopes?: string;
+  origin?: string;
+  pageSummary?: string;
+  pageTitle?: string;
+  path?: string;
+  reason?: string;
+  scopeSummary?: string;
+  targetUser?: string;
+  vaultItemTitle?: string;
+}
+
 export interface RequestSummary {
   action: ApprovalAction;
   authorizationSource?:
@@ -63,16 +93,13 @@ export interface RequestSummary {
     | "pending"
     | "unknown";
   applicationRecognition: ApplicationRecognition;
-  authorizationScope?: {
-    kind: "application";
-    resource: "secret" | "ssh";
-  };
   client: ClientObservation;
   createdAt: string;
   expiresAt: string;
   requestId: string;
   requesterName: string;
   status: ApprovalStatus;
+  systemAuth?: SystemAuthSummary;
   targetLabel: string;
   verifiedVersion: number;
 }

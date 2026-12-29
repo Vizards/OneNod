@@ -200,6 +200,8 @@ func runCLI(args []string, deps dependencies) error {
 		return runCatalog(remaining[1:], config, deps)
 	case "read":
 		return runRead(remaining[1:], config, deps)
+	case "system-auth":
+		return runSystemAuth(remaining[1:], config, deps)
 	case "secret":
 		return runSecret(remaining[1:], config, deps)
 	case "item":
@@ -267,7 +269,7 @@ func prepareRequesterInvocation(
 
 func requesterCommand(command string) bool {
 	switch command {
-	case "preflight", "enroll", "catalog", "read", "secret", "item", "ssh", "agent":
+	case "preflight", "enroll", "catalog", "read", "secret", "system-auth", "item", "ssh", "agent":
 		return true
 	default:
 		return false
@@ -298,6 +300,7 @@ Usage:
   may [--origin URL] preflight
   may [--origin URL] enroll [--name "MacBook"] [--new-identity]
   may [--origin URL] catalog search <query>
+  may [--origin URL] system-auth <check|status|seal|dialog|sudo|browser-approve> ...
   may [--origin URL] read [--no-newline] op://Agent/<item>/<field>
   may [--origin URL] secret read --item <id> --field <id> [--expected-version n] [--raw]
   may [--origin URL] item create --spec <file|->
@@ -324,6 +327,9 @@ const catalogSearchUsage = "usage: may [global flags] catalog search <query>"
 func requestedHelp(args []string) (string, bool) {
 	helpRequested := false
 	for _, argument := range args {
+		if argument == "--" {
+			break
+		}
 		if argument == "-h" || argument == "--help" {
 			helpRequested = true
 			break
@@ -332,6 +338,9 @@ func requestedHelp(args []string) (string, bool) {
 	if !helpRequested {
 		for index := 0; index < len(args); index++ {
 			argument := args[index]
+			if argument == "--" {
+				break
+			}
 			switch argument {
 			case "-origin", "--origin", "-poll-interval", "--poll-interval", "-timeout", "--timeout":
 				index++
@@ -353,6 +362,9 @@ func requestedHelp(args []string) (string, bool) {
 	command := make([]string, 0, 3)
 	for index := 0; index < len(args); index++ {
 		argument := args[index]
+		if argument == "--" {
+			break
+		}
 		if argument == "help" || argument == "-h" || argument == "--help" {
 			continue
 		}
@@ -423,6 +435,8 @@ var commandHelp = map[string]string{
 	"read":                             "usage: may [global flags] read [--no-newline] op://Agent/<item>/<field>",
 	"secret":                           secretReadUsage,
 	"secret read":                      secretReadUsage,
+	"system-auth":                      systemAuthUsage,
+	"system-auth check":                systemCheckUsage,
 	"ssh":                              sshPublicKeyExportUsage,
 	"ssh public-key":                   sshPublicKeyExportUsage,
 	"ssh public-key export":            sshPublicKeyExportUsage,

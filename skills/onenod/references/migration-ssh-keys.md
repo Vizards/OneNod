@@ -57,9 +57,8 @@ The Agent performs representative, dependency-aware checks:
 - one fresh authentication or harmless command for each critical host class;
 - Git fetch for each distinct transport identity;
 - a disposable signed commit plus local or service verification for each
-  distinct signing identity;
-- both directions for peer-Mac access; and
-- one remembered-approval path on a representative key when reuse is intended.
+  distinct signing identity; and
+- both directions for peer-Mac access.
 
 Do not require the human to inspect hundreds of equivalent keys one by one.
 Every actual signature still follows normal PWA policy; public fingerprint

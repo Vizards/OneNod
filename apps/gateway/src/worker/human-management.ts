@@ -15,14 +15,9 @@ import {
   PASSKEY_USER_HANDLE,
   PASSKEY_USER_NAME,
 } from "../passkey-identity.js";
-import {
-  REJECT_QUEUED_REQUESTS_FOR_CREDENTIAL_SQL,
-  REJECT_QUEUED_REQUESTS_FOR_REQUESTER_SQL,
-  rejectQueuedRequestsForGrantSql,
-} from "./authorization-grants.js";
+import { interruptSystemChecks } from "./system-auth-check.js";
 import {
   GatewayHttpError,
-  assertExactKeys,
   deviceProofMessage,
   iso,
   json,
@@ -36,24 +31,27 @@ import {
   safeText,
 } from "./approval-http.js";
 import { ApprovalNotifications } from "./approval-notifications.js";
-import { projectGrantApplicationIdentity } from "./approval-projection.js";
 import { ApprovalRequestStore } from "./approval-request-store.js";
 import type {
   HumanCredentialRow,
   HumanDeviceRow,
   RequesterRow,
-  SecretAuthorizationGrantRow,
-  SshAuthorizationGrantRow,
 } from "./approval-types.js";
 import { HumanAccess } from "./human-access.js";
 import { storagePressure } from "./retention-policy.js";
+
+const REJECT_QUEUED_REQUESTS_FOR_REQUESTER_SQL = `UPDATE requests
+  SET status = 'rejected', decided_at = ?, authorized_until = NULL,
+      error_code = 'requester_revoked'
+  WHERE requester_device_id = ? AND status IN ('pending', 'approved')
+  RETURNING id`;
 
 export interface HumanManagementCallbacks {
   assertStorageGrowthAllowed(): void;
   audit(event: string, requestId?: string, actorId?: string): void;
 }
 
-/** Human devices, passkeys, remembered grants, and their revocation cascades. */
+/** Human devices, passkeys, and their revocation cascades. */
 export class HumanManagement {
   constructor(
     private readonly ctx: DurableObjectState,
@@ -124,216 +122,16 @@ export class HumanManagement {
       })),
     );
     const now = Date.now();
-    const lockGeneration = this.human.gatewayRuntimeState().lock_generation;
-    const secretAuthorizations = this.rows<SecretAuthorizationGrantRow>(
-      `SELECT id, requester_device_id, scope_id, client_application,
-              application_principal_scheme, application_signing_identifier,
-              application_team_identifier, application_signer_name,
-              item_id, item_title, field_id, field_label, field_type,
-              item_version, duration, lock_generation, created_at, expires_at,
-              revoked_at, use_count, authorized_by_credential_id
-       FROM secret_authorization_grants
-       WHERE revoked_at IS NULL
-         AND (expires_at IS NULL OR expires_at > ?)
-         AND (duration != 'until-lock' OR lock_generation = ?)
-       ORDER BY created_at DESC`,
-      now,
-      lockGeneration,
-    ).map((grant) => ({
-      client_application: grant.client_application,
-      application_identity: projectGrantApplicationIdentity(grant),
-      created_at: iso(grant.created_at),
-      duration: grant.duration,
-      expires_at: grant.expires_at ? iso(grant.expires_at) : undefined,
-      field_id: grant.field_id,
-      field_label: grant.field_label,
-      field_type: grant.field_type,
-      id: grant.id,
-      item_id: grant.item_id,
-      item_title: grant.item_title,
-      item_version: grant.item_version,
-      requester_device_id: grant.requester_device_id,
-      use_count: grant.use_count,
-    }));
-    const sshAuthorizations = this.rows<SshAuthorizationGrantRow>(
-      `SELECT id, requester_device_id, agent_instance_public_key, scope_id,
-              scope_kind, client_application, application_principal_scheme,
-              application_signing_identifier, application_team_identifier,
-              application_signer_name, item_id, item_title, item_version,
-              fingerprint, duration,
-              lock_generation, created_at, expires_at, revoked_at,
-              use_count, authorized_by_credential_id
-       FROM ssh_authorization_grants
-       WHERE revoked_at IS NULL
-         AND (expires_at IS NULL OR expires_at > ?)
-         AND (duration != 'until-lock' OR lock_generation = ?)
-       ORDER BY created_at DESC`,
-      now,
-      lockGeneration,
-    ).map((grant) => ({
-      created_at: iso(grant.created_at),
-      client_application: grant.client_application,
-      application_identity: projectGrantApplicationIdentity(grant),
-      duration: grant.duration,
-      expires_at: grant.expires_at ? iso(grant.expires_at) : undefined,
-      fingerprint: grant.fingerprint,
-      id: grant.id,
-      item_id: grant.item_id,
-      item_title: grant.item_title,
-      item_version: grant.item_version,
-      requester_device_id: grant.requester_device_id,
-      scope_kind: grant.scope_kind,
-      use_count: grant.use_count,
-    }));
     return json({
       credentials,
       devices,
       requesters,
       server_time: new Date(now).toISOString(),
-      secret_authorizations: secretAuthorizations,
-      ssh_authorizations: sshAuthorizations,
       storage: {
         database_size_bytes: this.sql.databaseSize,
         pressure: storagePressure(this.sql.databaseSize),
       },
     });
-  }
-
-  async authorizationSummary(request: Request): Promise<Response> {
-    await this.human.requireHumanSession(request);
-    const now = Date.now();
-    const lockGeneration = this.human.gatewayRuntimeState().lock_generation;
-    const secret = this.activeAuthorizationCount(
-      "secret_authorization_grants",
-      now,
-      lockGeneration,
-    );
-    const ssh = this.activeAuthorizationCount(
-      "ssh_authorization_grants",
-      now,
-      lockGeneration,
-    );
-    const expiries = [secret.next_expiry_at, ssh.next_expiry_at].filter(
-      (value): value is number => typeof value === "number",
-    );
-    const nextExpiry = expiries.length > 0 ? Math.min(...expiries) : undefined;
-    return json({
-      active_count: secret.count + ssh.count,
-      ...(nextExpiry === undefined
-        ? {}
-        : { next_expiry_at: new Date(nextExpiry).toISOString() }),
-      server_time: new Date(now).toISOString(),
-    });
-  }
-
-  private activeAuthorizationCount(
-    table: "secret_authorization_grants" | "ssh_authorization_grants",
-    now: number,
-    lockGeneration: number,
-  ): { count: number; next_expiry_at: number | null } {
-    return this.first<{ count: number; next_expiry_at: number | null }>(
-      `SELECT COUNT(*) AS count, MIN(expires_at) AS next_expiry_at
-       FROM ${table}
-       WHERE revoked_at IS NULL
-         AND (expires_at IS NULL OR expires_at > ?)
-         AND (duration != 'until-lock' OR lock_generation = ?)`,
-      now,
-      lockGeneration,
-    ) ?? { count: 0, next_expiry_at: null };
-  }
-
-  async revokeSecretAuthorization(
-    request: Request,
-    grantIdValue: string,
-  ): Promise<Response> {
-    const session = await this.human.requireHumanMutation(request);
-    assertExactKeys(await readJsonObject(request), []);
-    const grantId = safeIdentifier(grantIdValue, "grant_id");
-    const now = Date.now();
-    let affected: string[] = [];
-    this.ctx.storage.transactionSync(() => {
-      const updated = this.rows<{ id: string }>(
-        `UPDATE secret_authorization_grants SET revoked_at = ?
-         WHERE id = ? AND revoked_at IS NULL RETURNING id`,
-        now,
-        grantId,
-      );
-      if (updated.length !== 1) {
-        throw new GatewayHttpError("secret_authorization_not_found", 404);
-      }
-      affected = this.rejectQueuedRequestsForGrant("secret", grantId, now);
-      this.callbacks.audit("secret_authorization_revoked", undefined, session.credential_id);
-    });
-    this.publishRejectedGrantRequests(affected);
-    this.notifications.broadcastHumanEvent("management.changed", grantId);
-    return json({ ok: true, status: "revoked" });
-  }
-
-  async revokeSshAuthorization(
-    request: Request,
-    grantIdValue: string,
-  ): Promise<Response> {
-    const session = await this.human.requireHumanMutation(request);
-    assertExactKeys(await readJsonObject(request), []);
-    const grantId = safeIdentifier(grantIdValue, "grant_id");
-    const now = Date.now();
-    let affected: string[] = [];
-    this.ctx.storage.transactionSync(() => {
-      const updated = this.rows<{ id: string }>(
-        `UPDATE ssh_authorization_grants SET revoked_at = ?
-         WHERE id = ? AND revoked_at IS NULL RETURNING id`,
-        now,
-        grantId,
-      );
-      if (updated.length !== 1) {
-        throw new GatewayHttpError("ssh_authorization_not_found", 404);
-      }
-      affected = this.rejectQueuedRequestsForGrant("ssh", grantId, now);
-      this.callbacks.audit("ssh_authorization_revoked", undefined, session.credential_id);
-    });
-    this.publishRejectedGrantRequests(affected);
-    this.notifications.broadcastHumanEvent("management.changed", grantId);
-    return json({ ok: true, status: "revoked" });
-  }
-
-  private rejectQueuedRequestsForGrant(
-    kind: "secret" | "ssh",
-    grantId: string,
-    now: number,
-  ): string[] {
-    const affected = this.rows<{ id: string }>(
-      rejectQueuedRequestsForGrantSql(kind),
-      now,
-      grantId,
-      ...(kind === "secret" ? [grantId] : []),
-    );
-    for (const row of affected) {
-      this.requestStore.clearPendingPayload(row.id);
-      this.callbacks.audit("request_rejected_authorization_revoked", row.id, grantId);
-    }
-    return affected.map((row) => row.id);
-  }
-
-  private rejectQueuedRequestsForCredential(
-    credentialId: string,
-    now: number,
-  ): string[] {
-    const affected = this.rows<{ id: string }>(
-      REJECT_QUEUED_REQUESTS_FOR_CREDENTIAL_SQL,
-      now,
-      credentialId,
-      credentialId,
-      credentialId,
-    );
-    for (const row of affected) {
-      this.requestStore.clearPendingPayload(row.id);
-      this.callbacks.audit(
-        "request_rejected_authorization_revoked",
-        row.id,
-        credentialId,
-      );
-    }
-    return affected.map((row) => row.id);
   }
 
   rejectQueuedRequestsForRequester(
@@ -349,6 +147,7 @@ export class HumanManagement {
       this.requestStore.clearPendingPayload(row.id);
       this.callbacks.audit("request_rejected_requester_revoked", row.id, requesterDeviceId);
     }
+    affected.push(...interruptSystemChecks(this.sql, requesterDeviceId));
     return affected.map((row) => row.id);
   }
 
@@ -653,7 +452,6 @@ export class HumanManagement {
       throw new GatewayHttpError("last_credential_cannot_be_revoked", 409);
     }
     const now = Date.now();
-    let affectedRequests: string[] = [];
     this.ctx.storage.transactionSync(() => {
       const updated = this.rows<{ id: string }>(
         `UPDATE human_credentials SET revoked_at = ?
@@ -665,27 +463,10 @@ export class HumanManagement {
         throw new GatewayHttpError("credential_not_found", 404);
       }
       this.sql.exec(`DELETE FROM human_sessions WHERE credential_id = ?`, credentialId);
-      this.sql.exec(
-        `UPDATE ssh_authorization_grants SET revoked_at = ?
-         WHERE authorized_by_credential_id = ? AND revoked_at IS NULL`,
-        now,
-        credentialId,
-      );
-      this.sql.exec(
-        `UPDATE secret_authorization_grants SET revoked_at = ?
-         WHERE authorized_by_credential_id = ? AND revoked_at IS NULL`,
-        now,
-        credentialId,
-      );
-      affectedRequests = this.rejectQueuedRequestsForCredential(
-        credentialId,
-        now,
-      );
       this.human.markChallengeUsed(body.challenge_id);
       this.callbacks.audit("human_credential_revoked", undefined, credentialId);
       this.callbacks.audit("human_credential_revoke_authorized", undefined, authorizedBy);
     });
-    this.publishRejectedGrantRequests(affectedRequests);
     this.notifications.broadcastHumanEvent("management.changed", credentialId);
     this.notifications.closeCredentialSockets(credentialId);
     return json({ ok: true, status: "revoked" });
