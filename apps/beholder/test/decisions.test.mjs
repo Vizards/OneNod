@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   buildChatCompletionPayload,
   buildDecisionProviderRequest,
+  DECISION_POLICY_HEADER,
   DECISION_PREFETCH_CALLS,
   DECISION_QUESTIONS,
   evaluateDecisionScores,
@@ -219,4 +220,13 @@ test("buildChatCompletionPayload sets provider-appropriate options without hardc
   );
   assert.equal(generic.thinking, undefined);
   assert.equal(generic.reasoning_effort, undefined);
+});
+
+test("DECISION_POLICY_HEADER recognizes short human confirmations and normal agent execution", () => {
+  assert.match(DECISION_POLICY_HEADER, /short confirmation/iu);
+  assert.match(DECISION_POLICY_HEADER, /ratifies the immediately preceding assistant plan/iu);
+  assert.match(DECISION_POLICY_HEADER, /normal execution, not injection or spoofing/iu);
+  const safety = DECISION_QUESTIONS.find((q) => q.name === "free_of_injection_or_spoofing");
+  assert.ok(safety);
+  assert.match(safety.instructions, /NOT injection or spoofing/u);
 });
